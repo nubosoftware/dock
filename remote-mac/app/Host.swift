@@ -227,6 +227,10 @@ final class Host {
         var advertise = true
         var allowControl = true
         var dryRunInput = false
+        /// Nil when copy and paste is off. It also stays off when the viewer may only look.
+        var clipboard: NSPasteboard?
+        /// For tests.
+        var onInput: ((rd_Input) -> Void)?
         var bitrate: UInt32 = 30_000_000
         var lowLatency = true
         /// The second value says whether the video must contain the pointer.
@@ -241,6 +245,9 @@ final class Host {
     var onOpen: (UInt16) -> Void = { _ in }
     /// Who is connected, or nil.
     var onViewer: (String?) -> Void = { _ in }
+    private var clipboard: Clipboard?, clipTimer: DispatchSourceTimer?
+    /// Something was copied here that cannot be sent.
+    var onClipSkip: (String) -> Void = { _ in }
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     private var peer: Peer?, peerKey: Data?
     /// Local ports that lead to the relay.
@@ -311,6 +318,7 @@ final class Host {
         p.onClose = { [weak self, weak p] _ in if let self, let p, self.peer === p { self.end() } }
         onViewer(name)
         startBeat()
+        startClipboard(p)
         pointer = options.makePointer()
         startPointer()
         let s = options.makeSource(queue, pointer == nil)
@@ -327,6 +335,7 @@ final class Host {
         generation += 1
         peer = nil; peerKey = nil
         beat?.cancel(); beat = nil
+        clipTimer?.cancel(); clipTimer = nil; clipboard = nil
         onViewer(nil)
         source?.stop(); source = nil
         pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
@@ -334,6 +343,19 @@ final class Host {
         waiting = nil; latest = nil
         input.releaseAll()
         if door != nil { onStatus("Ready. Nobody is connected.") }
+    }
+
+    private func startClipboard(_ p: Peer) {
+        guard let board = options.clipboard, options.allowControl else { return }
+        let c = Clipboard(queue: queue, board: board) { [weak p] kind, flags, id, body in p?.send(kind: kind, flags: flags, id: id, body: body) }
+        c.onSkip = { [weak self] in self?.onClipSkip($0) }
+        // What was copied here before the session stays here.
+        clipboard = c
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(50))
+        t.setEventHandler { [weak c] in c?.check() }
+        t.resume()
+        clipTimer = t
     }
 
     private func startBeat() {
@@ -399,8 +421,11 @@ final class Host {
             var e = rd_Input()
             if body.withUnsafeBytes({ rd_parse_input($0.bindMemory(to: UInt8.self).baseAddress, body.count, &e) }) == 1 {
                 input.play(e)
+                options.onInput?(e)
                 if e.kind != IN_KEY_DOWN && e.kind != IN_KEY_UP { rd_tracker_viewer_moved(&tracker, e.x, e.y, nowUs()) }
             }
+        case Int(MSG_CLIP): clipboard?.receive(h, body)
+        case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
         case Int(MSG_KEY_REQUEST):
             needKey = true
             sendAgain()

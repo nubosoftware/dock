@@ -268,3 +268,52 @@ test "a viewer returns only after a failed capture" {
     assert !may_return(BYE_STOPPED) && !may_return(BYE_REPLACED) && !may_return(BYE_REMOVED) && !may_return(BYE_DISCONNECTED)
     assert !may_return(0) && !may_return(99)
 }
+
+test "clipboard forms never reach outside the copy" (seed: u64, mut random: std.Tape) {
+    let b: [u8; 64] = [0u8; 64]
+    for _ in 0..40u64 {
+        let size = random.pick(65)
+        std.bytes.store_u32_le_slice(mut b, 0, random.pick(6).to_u32())
+        std.bytes.store_u32_le_slice(mut b, 4, match random.pick(3) { 0 => 0xffff_ffff, 1 => random.pick(70).to_u32(), _ => random.pick(20).to_u32() })
+        let f = ClipForm { form: 0, len: 0, start: 0 }
+        let at = random.pick(70)
+        if clip_form(b[0..size], at, mut f) {
+            assert f.form >= 1 && f.form <= 4
+            assert f.start == at + 8 && f.start + f.len.to_u64() <= size
+        } else {
+            let form = std.bytes.load_u32_le(b, 0)
+            let len = std.bytes.load_u32_le(b, 4).to_u64()
+            assert !(at == 0 && size >= 8 && form >= 1 && form <= 4 && len <= size - 8)
+        }
+    }
+}
+
+test "clipboard pieces are put together in order and within the limit" {
+    let c = ClipIn.start()
+    assert c.take(1, 0, 10) == 0
+    assert c.take(1, 1, 10) == 3
+    assert c.take(2, 0, 10) == 0
+    assert c.take(1, 2, 10) == 5
+    assert c.size == 20
+    assert c.take(1, 0, 10) == 0
+    assert c.take(5, 3, 7) == 7
+    // A newer copy replaces an unfinished one.
+    assert c.take(6, 1, 10) == 3
+    assert c.take(7, 1, 10) == 3
+    assert c.take(6, 2, 10) == 0
+    assert c.take(7, 2, 10) == 5
+    // Too large.
+    assert c.take(8, 1, 65_536) == 3
+    for _ in 0..127u64 { assert c.take(8, 0, 65_536) == 1 }
+    assert c.take(8, 2, 1) == 0
+    assert c.take(8, 2, 1) == 0
+}
+
+test "clipboard pieces have a limited size in both directions" {
+    let b: [u8; 24] = [0u8; 24]
+    let g = blank_header()
+    assert put_header(Header { kind: CLIP, flags: 0, len: 65_536, id: 0, time_us: 0 }, mut b)
+    assert parse_header(b, true, mut g) && parse_header(b, false, mut g)
+    assert put_header(Header { kind: CLIP, flags: 0, len: 65_537, id: 0, time_us: 0 }, mut b)
+    assert !parse_header(b, true, mut g) && !parse_header(b, false, mut g)
+}

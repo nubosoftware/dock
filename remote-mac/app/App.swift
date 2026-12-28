@@ -61,14 +61,18 @@ final class Model: ObservableObject {
     /// For testing the relay on a network where a direct connection works.
     @Published var alwaysRelay = UserDefaults.standard.bool(forKey: "alwaysRelay") { didSet { UserDefaults.standard.set(alwaysRelay, forKey: "alwaysRelay") } }
     private var relayHost: RelayHost?
-    private var connector: Connector?
+    @Published private var connector: Connector?
+    /// Copy and paste, both as the viewer and as the host. Fixed while either is in use.
+    @Published var shareClipboard = UserDefaults.standard.object(forKey: "clipboard") as? Bool ?? true { didSet { UserDefaults.standard.set(shareClipboard, forKey: "clipboard") } }
+    @Published var clipNote = ""
+    var clipboardFixed: Bool { sharing || connector != nil }
     /// Opens at login and stays awake on power, so that this Mac can be reached when nobody is there.
     @Published var unattended = UserDefaults.standard.bool(forKey: "unattended")
     @Published var unattendedStatus = ""
     @Published var connectedViewer: String?
     private let awake = Awake()
     private var window: NSWindow?
-    private var closer: WindowCloser?
+    private var closer: WindowCloser?, route = ""
 
     func open() {
         if trust != nil { return }
@@ -170,7 +174,10 @@ final class Model: ObservableObject {
             hostStatus = "To allow control, turn on Blood Remote under Privacy & Security > Accessibility, then share again. Or turn control off."
             return
         }
-        let h = Host(.init(identity: trust.identity, trusted: { trust.viewer($0)?.name }, port: sharingPort, allowControl: allowControl))
+        var o = Host.Options(identity: trust.identity, trusted: { trust.viewer($0)?.name }, port: sharingPort, allowControl: allowControl)
+        o.clipboard = shareClipboard ? .general : nil
+        let h = Host(o)
+        h.onClipSkip = { [weak self] s in DispatchQueue.main.async { self?.clipNote = s } }
         h.onStatus = { [weak self] s in DispatchQueue.main.async { self?.hostStatus = s } }
         h.onOpen = { [weak self, weak h] port in
             DispatchQueue.main.async {
@@ -291,7 +298,14 @@ final class Model: ObservableObject {
         connector = c; viewing = d.key
         // `shown` stays on screen, dimmed, until a new view is connected.
         var view: RemoteView?, shown: RemoteView?
-        c.prepare = { view = RemoteView(viewer: $0) }
+        let board: NSPasteboard? = shareClipboard ? .general : nil
+        clipNote = ""
+        c.prepare = { [weak self] v in
+            v.board = board
+            if let old = shown?.viewer { v.clipSeen = old.lastClipSeen() }
+            v.onClipSkip = { s in DispatchQueue.main.async { self?.clipSkipped(s) } }
+            view = RemoteView(viewer: v)
+        }
         c.onLost = { [weak self] why in shown?.lost(); self?.viewStatus = "\(why) Reconnecting…" }
         c.onStatus = { [weak self] in self?.viewStatus = $0 }
         c.onConnected = { [weak self, weak c] v, route in if let self, let c, self.connector === c, let view { shown = view; self.show(view, d.name, route) } }
@@ -308,6 +322,14 @@ final class Model: ObservableObject {
         c.start()
     }
 
+    /// Also for a moment in the title of the remote window, because the main window may be behind it.
+    private func clipSkipped(_ why: String) {
+        clipNote = why
+        guard let w = window else { return }
+        w.subtitle = why
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak w] in if let w, w.subtitle == why { w.subtitle = self?.route ?? "" } }
+    }
+
     private func show(_ view: RemoteView, _ name: String, _ route: Route) {
         connecting = false
         viewStatus = "Connected to \(name) (\(route.rawValue))"
@@ -315,8 +337,9 @@ final class Model: ObservableObject {
         let w = old ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = name
         w.subtitle = route.rawValue
+        self.route = route.rawValue
         w.contentView = view
-        let c = WindowCloser(closed: { [weak self] in self?.connector?.cancel() }, blurred: { [weak view] in view?.releaseAll() })
+        let c = WindowCloser(closed: { [weak self] in self?.connector?.cancel() }, focused: { [weak view] in view?.viewer.focus(true) }, blurred: { [weak view] in view?.releaseAll(); view?.viewer.focus(false) })
         w.delegate = c
         closer = c
         window = w
@@ -327,12 +350,15 @@ final class Model: ObservableObject {
             w.makeKeyAndOrderFront(nil)
         }
         w.makeFirstResponder(view)
+        // After reconnecting, the window has the focus already.
+        if w.isKeyWindow { view.viewer.focus(true) }
     }
 }
 
 final class WindowCloser: NSObject, NSWindowDelegate {
-    let closed: () -> Void, blurred: () -> Void
-    init(closed: @escaping () -> Void, blurred: @escaping () -> Void) { self.closed = closed; self.blurred = blurred }
+    let closed: () -> Void, focused: () -> Void, blurred: () -> Void
+    init(closed: @escaping () -> Void, focused: @escaping () -> Void, blurred: @escaping () -> Void) { self.closed = closed; self.focused = focused; self.blurred = blurred }
+    func windowDidBecomeKey(_ n: Notification) { focused() }
     func windowWillClose(_ n: Notification) { closed() }
     func windowDidResignKey(_ n: Notification) { blurred() }
 }
@@ -363,13 +389,21 @@ struct MainView: View {
                         HStack {
                             Text(m.code).font(.system(.title3, design: .monospaced)).textSelection(.enabled)
                             Spacer()
-                            Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(m.code, forType: .string) }
+                            Button("Copy") { copySecret(m.code) }
                             Button("Cancel") { m.hideCode() }
                         }
                         Text("Enter this code on the other Mac. It works once, for 10 minutes. That Mac can then connect whenever this one is sharing.").font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 if !m.pairStatus.isEmpty { Text(m.pairStatus).foregroundStyle(.secondary) }
+            }
+            Section("Copy and paste") {
+                Toggle(isOn: $m.shareClipboard) {
+                    Text("Share the clipboard")
+                    Text("Text and pictures copied on one Mac can be pasted on the other during a session with control. To change it, stop sharing and close the remote window.").font(.callout).foregroundStyle(.secondary)
+                }.disabled(m.clipboardFixed)
+                if m.shareClipboard, let why = clipboardProblem() { Text(why).foregroundStyle(.red) }
+                if !m.clipNote.isEmpty { Text(m.clipNote).foregroundStyle(.secondary) }
             }
             Section("My Macs") {
                 if m.hosts.isEmpty { Text("Pair with a Mac below to control it from here.").foregroundStyle(.secondary) }
@@ -470,7 +504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.title = "Blood Remote"
         w.isReleasedWhenClosed = false
         w.contentView = NSHostingView(rootView: MainView(m: model))
-        w.setContentSize(NSSize(width: 520, height: 730))
+        w.setContentSize(NSSize(width: 520, height: 780))
         w.center()
         window = w
         status = StatusItem(model) { [weak self] in self?.show() }

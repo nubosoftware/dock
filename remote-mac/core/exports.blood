@@ -86,3 +86,12 @@ pub fn alive_heard(mut a: rd.Alive, now_us: u64) { a.heard(now_us) }
 
 @export("rd_alive_dead")
 pub fn alive_dead(a: rd.Alive, now_us: u64) -> u32 { flag(a.dead(now_us)) }
+
+@export("rd_clip_form")
+pub fn clip_form(src: [u8], at: u64, mut f: rd.ClipForm) -> u32 { flag(rd.clip_form(src, at, mut f)) }
+
+@export("rd_clip_start")
+pub fn clip_start(mut c: rd.ClipIn) { c = rd.ClipIn.start() }
+
+@export("rd_clip_take")
+pub fn clip_take(mut c: rd.ClipIn, id: u32, flags: u32, len: u32) -> u32 { c.take(id, flags, len) }

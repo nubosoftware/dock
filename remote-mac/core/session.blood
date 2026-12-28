@@ -215,3 +215,33 @@ priv const SILENCE_US: u64 = 10_000_000
 pub fn Alive.start(now_us: u64) -> Alive { Alive { heard_us: now_us } }
 pub fn Alive.heard(mut a: Alive, now_us: u64) { a.heard_us = now_us }
 pub fn Alive.dead(a: Alive, now_us: u64) -> bool { now_us > a.heard_us && now_us - a.heard_us >= SILENCE_US }
+
+/// Puts the pieces of one copy together. A newer copy replaces an unfinished one.
+@repr(C) @derive(Copy)
+pub struct ClipIn {
+    pub id: u32
+    pub size: u32
+    pub open: u32
+}
+
+/// Bits of the answer from `take`.
+pub const CLIP_KEEP: u32 = 1
+pub const CLIP_FIRST: u32 = 2
+pub const CLIP_DONE: u32 = 4
+
+pub fn ClipIn.start() -> ClipIn { ClipIn { id: 0, size: 0, open: 0 } }
+
+/// 0 for a piece that does not belong or makes the copy too large.
+pub fn ClipIn.take(mut c: ClipIn, id: u32, flags: u32, len: u32) -> u32 {
+    let first = (flags & 1) != 0
+    if first { c = ClipIn { id: id, size: 0, open: 1 } }
+    if c.open == 0 || id != c.id { return 0 }
+    if len > MAX_CLIP - c.size {
+        c.open = 0
+        return 0
+    }
+    c.size += len
+    let done = (flags & 2) != 0
+    if done { c.open = 0 }
+    CLIP_KEEP | (if first { CLIP_FIRST } else { 0 }) | (if done { CLIP_DONE } else { 0 })
+}

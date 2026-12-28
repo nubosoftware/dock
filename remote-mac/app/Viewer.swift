@@ -19,6 +19,14 @@ final class Viewer {
     private(set) var latencies: [UInt32] = []
 
     private var heard = false
+    /// Set before connecting. Nil when copy and paste is off.
+    var board: NSPasteboard?
+    var onClipSkip: (String) -> Void = { _ in }
+    /// The last change of the clipboard that the viewer before this one looked at, so that coming back does not send an old copy.
+    var clipSeen = -1
+    /// Input that waits until a copy is sent, so that a paste does not come first.
+    private var heldBack: [() -> Void]?, holds = 0
+    private var clipboard: Clipboard?, clipTimer: DispatchSourceTimer?, focused = false, controls = false
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     /// False when the host ended the session on purpose.
     private(set) var mayReturn = true
@@ -39,6 +47,9 @@ final class Viewer {
             p.onClose = { [weak self] why in
                 guard let self else { return }
                 self.beat?.cancel(); self.beat = nil
+                self.clipTimer?.cancel(); self.clipTimer = nil
+                if let c = self.clipboard { self.clipSeen = max(self.clipSeen, c.seen) }
+                self.clipboard = nil; self.heldBack = nil
                 if let d = self.decoder { VTDecompressionSessionInvalidate(d) }
                 self.decoder = nil
                 self.peer = nil
@@ -55,8 +66,48 @@ final class Viewer {
             }
             t.resume()
             beat = t
+            startClipboard(p)
         }
     }
+
+    private func startClipboard(_ p: Peer) {
+        guard let board else { return }
+        let c = Clipboard(queue: queue, board: board, seen: clipSeen) { [weak p] kind, flags, id, body in p?.send(kind: kind, flags: flags, id: id, body: body) }
+        c.onSkip = { [weak self] in self?.onClipSkip($0) }
+        c.onIdle = { [weak self] in self?.letGo() }
+        clipboard = c
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.25, repeating: .milliseconds(250), leeway: .milliseconds(50))
+        t.setEventHandler { [weak self] in self?.checkClipboard() }
+        t.resume()
+        clipTimer = t
+    }
+
+    /// Only while the user works in the remote window, and only if the host lets this Mac control it.
+    private func checkClipboard() {
+        guard heard, focused, controls, let clipboard else { return }
+        clipboard.check()
+        clipSeen = clipboard.seen
+    }
+    /// For the viewer after this one.
+    func lastClipSeen() -> Int { queue.sync { max(clipSeen, clipboard?.seen ?? -1) } }
+
+    private func inOrder(_ f: @escaping () -> Void) { if heldBack != nil { heldBack?.append(f) } else { f() } }
+    private func letGo() {
+        let all = heldBack ?? []
+        heldBack = nil
+        all.forEach { $0() }
+    }
+    /// Before a shortcut, such as paste. Not for long, because the user is waiting.
+    private func holdForClipboard() {
+        checkClipboard()
+        guard clipboard?.busy == true, heldBack == nil else { return }
+        heldBack = []
+        holds += 1
+        let mine = holds
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in if let self, self.holds == mine { self.letGo() } }
+    }
+    func focus(_ on: Bool) { queue.async { self.focused = on; self.checkClipboard() } }
 
     private func goodbye(_ body: Data) {
         let reason = UInt32(body.first ?? 0)
@@ -76,17 +127,22 @@ final class Viewer {
 
     func send(_ e: rd_Input) {
         queue.async { [self] in
-            var c = e
-            rd_held_apply(&held, &c)
-            peer?.send(input: c)
+            if e.kind == IN_KEY_DOWN && e.mods & UInt32(NSEvent.ModifierFlags.command.rawValue) != 0 { holdForClipboard() }
+            inOrder { [self] in
+                var c = e
+                rd_held_apply(&held, &c)
+                peer?.send(input: c)
+            }
         }
     }
 
     /// Called when the window loses focus, because the key-up would go to another window.
     func releaseAll(x: UInt32, y: UInt32) {
         queue.async { [self] in
-            var e = rd_Input()
-            while rd_held_release(&held, &e) == 1 { e.x = x; e.y = y; peer?.send(input: e) }
+            inOrder { [self] in
+                var e = rd_Input()
+                while rd_held_release(&held, &e) == 1 { e.x = x; e.y = y; peer?.send(input: e) }
+            }
         }
     }
 
@@ -96,7 +152,12 @@ final class Viewer {
         case Int(MSG_FRAME): decode(h, body)
         case Int(MSG_POINTER):
             var p = rd_Pointer()
-            if body.withUnsafeBytes({ rd_parse_pointer($0.bindMemory(to: UInt8.self).baseAddress, body.count, &p) }) == 1 { onPointer(p, h.time_us) }
+            if body.withUnsafeBytes({ rd_parse_pointer($0.bindMemory(to: UInt8.self).baseAddress, body.count, &p) }) == 1 {
+                controls = p.state & 2 != 0
+                onPointer(p, h.time_us)
+            }
+        case Int(MSG_CLIP): clipboard?.receive(h, body)
+        case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
         case Int(MSG_SHAPE): if let (image, s) = readShape(body) { onShape(image, s) }
         default: break
         }
