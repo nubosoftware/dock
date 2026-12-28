@@ -154,3 +154,22 @@ pub fn Tracker.observe(mut t: Tracker, x: u32, y: u32, visible: bool, now_us: u6
     t.told = 1
     true
 }
+
+/// A pairing code pairs one device and stops working after ten minutes.
+@repr(C) @derive(Copy)
+pub struct Invite {
+    pub made_us: u64
+    pub used: u32
+    pub pad: u32
+}
+
+priv const INVITE_US: u64 = 600_000_000
+
+pub fn Invite.start(now_us: u64) -> Invite { Invite { made_us: now_us, used: 0, pad: 0 } }
+
+/// True once at most.
+pub fn Invite.take(mut i: Invite, now_us: u64) -> bool {
+    if i.used != 0 || now_us < i.made_us || now_us - i.made_us >= INVITE_US { return false }
+    i.used = 1
+    true
+}

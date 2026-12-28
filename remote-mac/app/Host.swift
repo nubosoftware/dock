@@ -219,7 +219,9 @@ final class InputPlayer {
 
 final class Host {
     struct Options {
-        var code: String
+        var identity: Identity
+        /// The name of a trusted Mac, or nil for any other key.
+        var trusted: (Data) -> String?
         var port: UInt16 = 0
         var loopbackOnly = false
         var advertise = true
@@ -234,9 +236,10 @@ final class Host {
     let queue = DispatchQueue(label: "blood.remote.host", qos: .userInteractive)
     var onStatus: (String) -> Void = { _ in }
     private let options: Options
-    private var listener: NWListener?
-    private var pending: [ObjectIdentifier: Peer] = [:]
-    private var peer: Peer?
+    private var door: Door?
+    private(set) var port: UInt16 = 0
+    var onOpen: (UInt16) -> Void = { _ in }
+    private var peer: Peer?, peerKey: Data?
     private var source: FrameSource?
     private var pointer: PointerSource?
     private var pointerTimer: DispatchSourceTimer?
@@ -258,48 +261,35 @@ final class Host {
     init(_ o: Options) { options = o; input = InputPlayer(dryRun: o.dryRunInput); encoder.lowLatency = o.lowLatency }
 
     func start() throws {
-        let p = secureParameters(code: options.code)
-        if options.loopbackOnly { p.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: options.port)!) }
-        else { p.includePeerToPeer = false }
-        let l = options.loopbackOnly ? try NWListener(using: p) : try NWListener(using: p, on: options.port == 0 ? .any : NWEndpoint.Port(rawValue: options.port)!)
-        if options.advertise { l.service = NWListener.Service(type: serviceType) }
-        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-        l.stateUpdateHandler = { [weak self] s in
-            if case .failed(let e) = s { self?.onStatus("Cannot share: \(e.localizedDescription)") }
-            if case .ready = s { self?.onStatus("Waiting for a viewer on port \(self?.listener?.port?.rawValue ?? 0)") }
+        let trusted = options.trusted
+        let d = Door(queue: queue, port: options.port, loopbackOnly: options.loopbackOnly, service: options.advertise ? .init(type: serviceType, txtRecord: NWTXTRecord(["id": options.identity.id])) : nil, refused: "") { [identity = options.identity] in
+            trustedParameters(identity) { trusted($0) != nil }
         }
-        listener = l
-        l.start(queue: queue)
+        d.onOpen = { [weak self] port in self?.port = port; self?.onOpen(port); self?.onStatus("Ready. Nobody is connected.") }
+        d.onFail = { [weak self] in self?.onStatus("Cannot share: \($0)") }
+        d.onPeer = { [weak self] p in
+            // Checked again, because the Mac may have been removed during the handshake.
+            guard let self, let key = provenKey(p.connection), let name = trusted(key) else { return p.close("") }
+            self.peer?.close("")
+            self.begin(p, key: key, name: name)
+        }
+        door = d
+        try d.open()
     }
 
     func stop() {
         queue.sync {
-            listener?.cancel(); listener = nil
-            pending.values.forEach { $0.close("") }
+            door?.close(); door = nil
             peer?.close("")
         }
     }
 
-    private func accept(_ c: NWConnection) {
-        guard pending.count < 8 else { return c.cancel() }
-        let p = Peer(c, isHost: true, queue: queue)
-        let id = ObjectIdentifier(p)
-        pending[id] = p
-        // The code is proved by the time a connection is ready. Until then it can do nothing.
-        p.onReady = { [weak self, weak p] in
-            guard let self, let p else { return }
-            self.pending[id] = nil
-            self.peer?.close("")
-            self.begin(p)
-        }
-        p.onClose = { [weak self] _ in self?.pending[id] = nil }
-        queue.asyncAfter(deadline: .now() + 8) { [weak self] in self?.pending[id]?.close("") }
-        p.start()
-    }
+    /// Ends the session of a Mac that is no longer trusted.
+    func dismiss(_ key: Data) { queue.async { if self.peerKey == key { self.peer?.close("") } } }
 
-    private func begin(_ p: Peer) {
+    private func begin(_ p: Peer, key: Data, name: String) {
         generation += 1
-        peer = p
+        peer = p; peerKey = key
         needKey = true
         waiting = nil; latest = nil
         rd_pacer_start(options.bitrate, &pacer)
@@ -312,18 +302,18 @@ final class Host {
         s.onStop = { [weak self] why in self?.onStatus(why); self?.peer?.close(why) }
         source = s
         s.start()
-        onStatus("A viewer is connected")
+        onStatus("\(name) is connected\(options.allowControl ? " and can control this Mac" : " and can see this screen").")
     }
 
     private func end() {
         generation += 1
-        peer = nil
+        peer = nil; peerKey = nil
         source?.stop(); source = nil
         pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
         encoder.stop()
         waiting = nil; latest = nil
         input.releaseAll()
-        if listener != nil { onStatus("Waiting for a viewer on port \(listener?.port?.rawValue ?? 0)") }
+        if door != nil { onStatus("Ready. Nobody is connected.") }
     }
 
     private func startPointer() {

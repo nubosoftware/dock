@@ -18,6 +18,8 @@ pub const SHAPE: u32 = 7
 pub const ACK: u32 = 3
 pub const EVENT: u32 = 4
 pub const KEY_REQUEST: u32 = 5
+/// Both ways, and only on a pairing connection.
+pub const PAIR: u32 = 8
 
 @repr(C) @derive(Copy)
 pub struct Header {
@@ -51,6 +53,7 @@ pub const SCROLL: u32 = 6
 
 /// Which messages each side may send, and how long their bodies may be.
 priv fn length_ok(kind: u32, from_viewer: bool, len: u32) -> bool {
+    if kind == PAIR { return len > 67 && len <= 67 + MAX_NAME }
     if from_viewer {
         return (kind == ACK && len == 0) || (kind == EVENT && len == 32) || (kind == KEY_REQUEST && len == 0)
     }
@@ -207,5 +210,23 @@ pub fn parse_shape(src: [u8], mut s: Shape) -> bool {
     }
     if !shape_ok(got) || src.len() != SHAPE_HEADER + (got.width * got.height * 4).to_u64() { return false }
     s = got
+    true
+}
+
+/// Longest device name in bytes.
+pub const MAX_NAME: u32 = 128
+
+/// A PAIR body: `u16` port for later connections (0 from a viewer), the P-256 public key as an
+/// uncompressed point (65 bytes), then the device's name in UTF-8.
+@repr(C) @derive(Copy)
+pub struct Pair {
+    pub port: u32
+    pub name_len: u32
+}
+
+pub fn parse_pair(src: [u8], mut p: Pair) -> bool {
+    // An uncompressed point starts with 4. Whether it is on the curve is for the crypto library.
+    if src.len() <= 67 || src.len() > 67 + MAX_NAME.to_u64() || src[2] != 4 { return false }
+    p = Pair { port: src[0].to_u32() | (src[1].to_u32() << 8), name_len: (src.len() - 67).to_u32() }
     true
 }

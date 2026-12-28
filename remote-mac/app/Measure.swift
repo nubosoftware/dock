@@ -2,6 +2,7 @@
 //   measure-host PORT WIDTH HEIGHT SECONDS [screen]   test picture, or the real screen
 //   measure-view PORT SECONDS                          no window; sends harmless pointer moves
 import AppKit
+import CryptoKit
 import Foundation
 import Network
 
@@ -14,13 +15,21 @@ func ms(_ v: [UInt32], _ q: Double) -> String {
     v.isEmpty ? "-" : String(format: "%.1f", Double(v.sorted()[min(v.count - 1, Int(Double(v.count) * q))]) / 1000)
 }
 
+/// Keys for measuring, made from the code so that both processes know both. Never used by the app.
+private func measuringIdentity(_ code: String, _ role: String) -> Identity {
+    let d = Data(HMAC<SHA256>.authenticationCode(for: Data(role.utf8), using: SymmetricKey(data: Data(code.utf8))))
+    let k = try! P256.Signing.PrivateKey(rawRepresentation: d)
+    return try! Identity(key: SecKeyCreateWithData(k.x963Representation as CFData, [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPrivate] as CFDictionary, nil)!)
+}
+
 func measure(_ a: [String]) -> Int32 {
     setvbuf(stdout, nil, _IOLBF, 0)
     // The built-in cursors are empty until the application object exists.
     _ = NSApplication.shared
     guard let raw = ProcessInfo.processInfo.environment["RD_CODE"], let code = PairingCode.normalize(raw), a.count >= 3, let port = UInt16(a[1]) else { print("bad arguments"); return 2 }
     if a[0] == "measure-host", a.count >= 5, let w = Int(a[2]), let h = Int(a[3]), let secs = Double(a[4]) {
-        var o = Host.Options(code: code, port: port)
+        let viewerKey = measuringIdentity(code, "viewer").publicKey
+        var o = Host.Options(identity: measuringIdentity(code, "host"), trusted: { $0 == viewerKey ? "The measuring viewer" : nil }, port: port)
         o.lowLatency = ProcessInfo.processInfo.environment["RD_STANDARD"] == nil
         o.loopbackOnly = true; o.advertise = false; o.dryRunInput = true
         if a.last != "screen" { o.makeSource = { q, _ in TestSource(queue: q, width: w, height: h) }; o.makePointer = { TestPointer() } }
@@ -47,7 +56,7 @@ func measure(_ a: [String]) -> Int32 {
     v.onPointer = { pointerUs.append(UInt32(clamping: nowUs() - $1)) }
     v.onShape = { _, _ in shapes += 1 }
     v.onClosed = { why = $0; print("view: closed: \($0)") }
-    v.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!), code: code)
+    v.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!), identity: measuringIdentity(code, "viewer"), hostKey: measuringIdentity(code, "host").publicKey)
     let c0 = cpuSeconds(), end = Date().addingTimeInterval(secs)
     var n: UInt32 = 0
     while Date() < end && why == nil {
