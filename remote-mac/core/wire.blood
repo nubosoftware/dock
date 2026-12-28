@@ -230,3 +230,15 @@ pub fn parse_pair(src: [u8], mut p: Pair) -> bool {
     p = Pair { port: src[0].to_u32() | (src[1].to_u32() << 8), name_len: (src.len() - 67).to_u32() }
     true
 }
+
+/// What a side sends to the relay before its ticket: "RDR1", then the ticket's length.
+pub const JOIN: u64 = 6
+pub const MAX_TICKET: u64 = 2048
+
+pub fn put_join(ticket_len: u64, mut out: [u8]) -> bool {
+    if out.len() < JOIN || ticket_len == 0 || ticket_len > MAX_TICKET { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, 0x3152_4452)
+    out[4] = (ticket_len & 255).to_u8()
+    out[5] = (ticket_len >> 8).to_u8()
+    true
+}

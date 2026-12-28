@@ -71,3 +71,6 @@ pub fn retry_ready(mut r: rd.Retry, now_us: u64) { r.ready(now_us) }
 
 @export("rd_retry_closed")
 pub fn retry_closed(mut r: rd.Retry, code: u32, now_us: u64, random: u32) -> u32 { r.closed(code, now_us, random) }
+
+@export("rd_put_join")
+pub fn put_join(ticket_len: u64, mut out: [u8]) -> u32 { flag(rd.put_join(ticket_len, mut out)) }

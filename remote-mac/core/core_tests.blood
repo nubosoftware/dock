@@ -230,3 +230,12 @@ test "no reconnecting after replaced, unauthorized or revoked" {
     assert r.closed(4003, 0, 7) == 0
     assert r.closed(4002, 0, 7) != 0
 }
+
+test "joining the relay starts with RDR1 and the ticket's length" {
+    let b: [u8; 6] = [0u8; 6]
+    assert put_join(0x0123, mut b)
+    assert b[0] == 82 && b[1] == 68 && b[2] == 82 && b[3] == 49 && b[4] == 0x23 && b[5] == 1
+    assert put_join(2048, mut b)
+    assert !put_join(2049, mut b)
+    assert !put_join(0, mut b)
+}

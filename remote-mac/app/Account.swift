@@ -103,6 +103,9 @@ final class CodeCatcher {
     }
 }
 
+/// What the service answered, as its own code.
+struct Refusal: Error { let code: String }
+
 final class Account: NSObject, URLSessionWebSocketDelegate {
     enum State: Equatable {
         case signedOut, signingIn, connecting, online
@@ -122,7 +125,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     var onRevoked: ([String]) -> Void = { _ in }
     /// Whether this Mac is registered. Kept between launches.
     var onSignedIn: (Bool) -> Void = { _ in }
-    /// For session offers, from the next step on.
+    /// Session offers and refusals.
     var onPush: ([String: Any]) -> Void = { _ in }
 
     private lazy var session: URLSession = {
@@ -134,7 +137,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     private var catcher: CodeCatcher?, attempt = 0
     private var socket: URLSessionWebSocketTask?
     private var retry = rd_Retry(), again: DispatchWorkItem?, alive: Timer?, answered = true
-    private var next = 0, calls: [Int: (Result<[String: Any], Error>) -> Void] = [:]
+    private var next = 0, calls: [Int: (Result<[String: Any], Refusal>) -> Void] = [:]
     private var listing = false, listAgain = false
     private var network: NWPathMonitor?, hadNetwork = true
 
@@ -207,6 +210,8 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         case "too_many_devices": return "The account has too many devices."
         case "rate_limited": return "Too many tries. Wait a minute and try again."
         case "not_found": return "The server does not know that device."
+        case "no_server": return "This Mac is not connected to the server."
+        case "no_answer": return "The server did not answer."
         default: return "The server refused (\(code.prefix(40)))."
         }
     }
@@ -240,7 +245,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         set(.signedOut)
     }
 
-    private func failCalls() { let c = calls; calls = [:]; listing = false; listAgain = false; c.values.forEach { $0(.failure(Failure("The server connection ended."))) } }
+    private func failCalls() { let c = calls; calls = [:]; listing = false; listAgain = false; c.values.forEach { $0(.failure(Refusal(code: "no_server"))) } }
 
     private func receive(_ t: URLSessionWebSocketTask) {
         t.receive { [weak self, weak t] r in
@@ -317,7 +322,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         switch type {
         case "ok", "error":
             guard let id = m["id"] as? Int, let f = calls.removeValue(forKey: id) else { return }
-            f(type == "ok" ? .success(m) : .failure(Failure(Self.explain(m["error"] as? String ?? "internal"))))
+            f(type == "ok" ? .success(m) : .failure(Refusal(code: m["error"] as? String ?? "internal")))
         case "devices.changed": list()
         case "device.revoked": if let d = m["device"] as? String { onRevoked([d]) }
         default: onPush(m)
@@ -338,12 +343,16 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     }
 
     func request(_ type: String, _ fields: [String: Any] = [:], done: @escaping (Result<[String: Any], Error>) -> Void) {
-        guard state == .online else { return done(.failure(Failure("Not connected to the server."))) }
+        call(type, fields) { r in done(r.mapError { Failure(Self.explain($0.code)) }) }
+    }
+
+    func call(_ type: String, _ fields: [String: Any] = [:], done: @escaping (Result<[String: Any], Refusal>) -> Void) {
+        guard state == .online else { return done(.failure(Refusal(code: "no_server"))) }
         next += 1
         let id = next
         calls[id] = done
         write(fields.merging(["id": id, "type": type]) { $1 })
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.calls.removeValue(forKey: id)?(.failure(Failure("The server did not answer."))) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.calls.removeValue(forKey: id)?(.failure(Refusal(code: "no_answer"))) }
     }
 
     /// Changes that come while a list is on its way cause one more, not many.

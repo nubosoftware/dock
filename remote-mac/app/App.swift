@@ -58,13 +58,18 @@ final class Model: ObservableObject {
     private(set) var trust: Trust?
     private var host: Host?, pairing: PairingHost?
     private var browsers: [NWBrowser] = []
-    private var viewer: Viewer?
+    /// For testing the relay on a network where a direct connection works.
+    @Published var alwaysRelay = UserDefaults.standard.bool(forKey: "alwaysRelay") { didSet { UserDefaults.standard.set(alwaysRelay, forKey: "alwaysRelay") } }
+    private var relayHost: RelayHost?
+    private var connector: Connector?
     private var window: NSWindow?
     private var closer: WindowCloser?
 
     func open() {
         if trust != nil { return }
         do { trust = try Trust(vault: KeychainVault()) } catch { hostStatus = error.localizedDescription; return fail(error.localizedDescription) }
+        relayHost = RelayHost(trust: trust!)
+        relayHost?.host = { [weak self] in self?.host }
         refresh()
         browse(serviceType) { [weak self] in self?.sharingNow = $0 }
         browse(pairingType) { [weak self] list in
@@ -109,6 +114,14 @@ final class Model: ObservableObject {
         }
         a.onSignedIn = { UserDefaults.standard.set($0, forKey: "signedIn") }
         a.onRevoked = { [weak self] in self?.revoked($0) }
+        a.onPush = { [weak self, weak a] m in
+            guard let self, let a else { return }
+            switch m["type"] as? String {
+            case "session.offer": self.relayHost?.offer(m, account: a)
+            case "session.rejected": self.connector?.rejected(m)
+            default: break
+            }
+        }
         account = a
         return a
     }
@@ -126,7 +139,7 @@ final class Model: ObservableObject {
     private func revoked(_ ids: [String]) {
         guard let keys = trust?.revoke(ids), !keys.isEmpty else { return }
         keys.forEach { host?.dismiss($0) }
-        if let viewing, keys.contains(viewing) { viewer?.close() }
+        if let viewing, keys.contains(viewing) { connector?.cancel() }
         refresh()
     }
 
@@ -164,6 +177,7 @@ final class Model: ObservableObject {
     func stopSharing() {
         UserDefaults.standard.set(false, forKey: "sharing")
         hideCode()
+        relayHost?.stop()
         host?.stop(); host = nil
         sharing = false; hostStatus = ""; pairStatus = ""
     }
@@ -209,7 +223,7 @@ final class Model: ObservableObject {
 
     func whereabouts(_ d: Device) -> String {
         if sharingNow.contains(where: { $0.device == d.id }) { return "Sharing now" }
-        return accountDevices.contains { $0.id == d.id && $0.online } ? "Online, but not sharing on this network" : "Not found on this network"
+        return accountDevices.contains { $0.id == d.id && $0.online } ? "Online, reachable through the relay when sharing" : "Not found"
     }
     /// Computers of the account that this Mac has not paired with. The account alone gives no access.
     var unpaired: [AccountDevice] { accountDevices.filter { d in d.canHost && !hosts.contains { $0.key == d.key } } }
@@ -238,37 +252,37 @@ final class Model: ObservableObject {
     }
 
     func connect(_ d: Device) {
-        viewer?.close(); viewer = nil
+        connector?.onEnd = { _ in }; connector?.cancel(); connector = nil
         window?.delegate = nil; window?.close(); window = nil
         var target = sharingNow.first { $0.device == d.id }?.endpoint
         if target == nil, let a = d.address, let port = NWEndpoint.Port(rawValue: d.port ?? sharingPort) { target = .hostPort(host: NWEndpoint.Host(a), port: port) }
-        guard let trust, let target else { return fail("\(d.name) is not sharing now.") }
-        connecting = true
-        viewStatus = "Connecting to \(d.name)…"; viewFailed = false
-        let v = Viewer()
-        viewer = v; viewing = d.key
-        // Made before connecting, so that it misses nothing.
-        let view = RemoteView(viewer: v)
-        v.onConnected = { [weak self] in DispatchQueue.main.async { if self?.viewer === v { self?.show(view, v, d.name) } } }
-        v.onClosed = { [weak self] why in
-            DispatchQueue.main.async {
-                guard let self, self.viewer === v else { return }
-                self.connecting = false
-                self.fail(why)
-                self.viewer = nil
-                self.window?.delegate = nil
-                self.window?.close()
-                self.window = nil
-            }
+        guard let trust else { return }
+        connecting = true; viewFailed = false
+        let c = Connector(to: d, direct: target, trust: trust, account: account, alwaysRelay: alwaysRelay)
+        connector = c; viewing = d.key
+        var view: RemoteView?
+        c.prepare = { view = RemoteView(viewer: $0) }
+        c.onStatus = { [weak self] in self?.viewStatus = $0 }
+        c.onConnected = { [weak self, weak c] v, route in if let self, let c, self.connector === c, let view { self.show(view, v, d.name, route) } }
+        c.onEnd = { [weak self, weak c] why in
+            guard let self, let c, self.connector === c else { return }
+            self.connecting = false
+            self.fail(why)
+            self.connector = nil; self.viewing = nil
+            view = nil
+            self.window?.delegate = nil
+            self.window?.close()
+            self.window = nil
         }
-        v.connect(to: target, identity: trust.identity, hostKey: d.key)
+        c.start()
     }
 
-    private func show(_ view: RemoteView, _ v: Viewer, _ name: String) {
+    private func show(_ view: RemoteView, _ v: Viewer, _ name: String, _ route: Route) {
         connecting = false
-        viewStatus = "Connected to \(name)"
+        viewStatus = "Connected to \(name) (\(route.rawValue))"
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = name
+        w.subtitle = route.rawValue
         w.isReleasedWhenClosed = false
         w.collectionBehavior = [.fullScreenPrimary]
         w.contentView = view
@@ -371,6 +385,7 @@ struct MainView: View {
                         if m.accountState == .stopped { Button("Reconnect") { m.reconnect() } }
                         Button("Sign Out") { m.signOut() }
                     }
+                    Toggle("Always use relay (for testing)", isOn: $m.alwaysRelay)
                 }
                 if !m.accountStatus.isEmpty { Text(m.accountStatus).foregroundStyle(.secondary) }
             }

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run build.sh first. `./test.sh trust` checks pairing and trust. `./test.sh account` checks sign-in and the control
-# channel; it starts the backend's dev server itself on port 18090. Without a name both run.
+# channel, and `./test.sh relay` connecting through the relay. Those two start the backend's dev server themselves, on
+# ports of their own. Without a name all run.
 set -eu
 cd "$(dirname "$0")"
 export BACKEND=${BACKEND:-../../blood-backend/backend}
@@ -18,10 +19,10 @@ run() {
     "$T/MacOS/BloodRemote" > "$OUT/$1.txt" 2>&1 && echo "$1: passed" || { cat "$OUT/$1.txt"; echo "$1: FAILED"; return 1; }
     [ -z "${VERBOSE:-}" ] || cat "$OUT/$1.txt"
 }
-[ $# -gt 0 ] || set -- trust account
+[ $# -gt 0 ] || set -- trust account relay
 PIDS=
 for t; do
-    if [ "$t" = account ] && [ ! -d "$BACKEND/node_modules" ]; then echo "account: skipped, no backend at BACKEND"; continue; fi
+    if [ "$t" != trust ] && [ ! -d "$BACKEND/node_modules" ]; then echo "$t: skipped, no backend at BACKEND"; continue; fi
     run "$t" & PIDS="$PIDS $!"
 done
 R=0

@@ -240,6 +240,8 @@ final class Host {
     private(set) var port: UInt16 = 0
     var onOpen: (UInt16) -> Void = { _ in }
     private var peer: Peer?, peerKey: Data?
+    /// Local ports that lead to the relay.
+    private var relayPorts: Set<UInt16> = []
     private var source: FrameSource?
     private var pointer: PointerSource?
     private var pointerTimer: DispatchSourceTimer?
@@ -284,6 +286,12 @@ final class Host {
         }
     }
 
+    /// 0 while it is not listening.
+    var listeningPort: UInt16 { queue.sync { door == nil ? 0 : port } }
+    /// A connection from this local port comes through the relay.
+    func relayOpens(_ from: UInt16) { queue.sync { _ = relayPorts.insert(from) } }
+    func relayEnded(_ from: UInt16) { queue.async { self.relayPorts.remove(from) } }
+
     /// Ends the session of a Mac that is no longer trusted.
     func dismiss(_ key: Data) { queue.async { if self.peerKey == key { self.peer?.close("") } } }
 
@@ -302,7 +310,9 @@ final class Host {
         s.onStop = { [weak self] why in self?.onStatus(why); self?.peer?.close(why) }
         source = s
         s.start()
-        onStatus("\(name) is connected\(options.allowControl ? " and can control this Mac" : " and can see this screen").")
+        var route = Route.direct
+        if case .hostPort(_, let from) = p.connection.endpoint, relayPorts.contains(from.rawValue) { route = .relay }
+        onStatus("\(name) is connected (\(route.rawValue))\(options.allowControl ? " and can control this Mac" : " and can see this screen").")
     }
 
     private func end() {
