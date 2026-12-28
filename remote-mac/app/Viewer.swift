@@ -1,0 +1,215 @@
+// Shows another Mac: receive, hardware decode, display, and send input.
+import AppKit
+import AVFoundation
+import Network
+import VideoToolbox
+
+final class Viewer {
+    let queue = DispatchQueue(label: "blood.remote.viewer", qos: .userInteractive)
+    var onPicture: (CVPixelBuffer, UInt64) -> Void = { _, _ in }
+    var onConnected: () -> Void = {}
+    var onClosed: (String) -> Void = { _ in }
+    private var peer: Peer?
+    private var format: CMFormatDescription?
+    private var decoder: VTDecompressionSession?
+    private var held = rd_Held()
+    private var askedForKey = false
+    private(set) var latencies: [UInt32] = []
+
+    func connect(to endpoint: NWEndpoint, code: String) {
+        queue.async { [self] in
+            let p = Peer(NWConnection(to: endpoint, using: secureParameters(code: code)), isHost: false, queue: queue)
+            peer = p
+            p.onReady = { [weak self] in self?.onConnected() }
+            p.onMessage = { [weak self] h, b in self?.handle(h, b) }
+            p.onClose = { [weak self] why in
+                guard let self else { return }
+                if let d = self.decoder { VTDecompressionSessionInvalidate(d) }
+                self.decoder = nil
+                self.peer = nil
+                self.onClosed(why)
+            }
+            p.start()
+        }
+    }
+
+    func close() { queue.async { self.peer?.close("") } }
+
+    func send(_ e: rd_Input) {
+        queue.async { [self] in
+            var c = e
+            rd_held_apply(&held, &c)
+            peer?.send(input: c)
+        }
+    }
+
+    /// Called when the window loses focus, because the key-up would go to another window.
+    func releaseAll(x: UInt32, y: UInt32) {
+        queue.async { [self] in
+            var e = rd_Input()
+            while rd_held_release(&held, &e) == 1 { e.x = x; e.y = y; peer?.send(input: e) }
+        }
+    }
+
+    private func handle(_ h: rd_Header, _ body: Data) {
+        switch Int(h.kind) {
+        case Int(MSG_CONFIG): configure(body)
+        case Int(MSG_FRAME): decode(h, body)
+        default: break
+        }
+    }
+
+    private func askForKey() {
+        if askedForKey { return }
+        askedForKey = true
+        peer?.send(kind: MSG_KEY_REQUEST)
+    }
+
+    private func configure(_ body: Data) {
+        var sets: [[UInt8]] = []
+        let b = [UInt8](body)
+        var i = 0
+        while i + 2 <= b.count {
+            let n = Int(b[i]) << 8 | Int(b[i + 1])
+            i += 2
+            guard n > 0, i + n <= b.count else { return askForKey() }
+            sets.append(Array(b[i..<i + n]))
+            i += n
+        }
+        let flat = sets.flatMap { $0 }, sizes = sets.map(\.count)
+        var f: CMFormatDescription?
+        flat.withUnsafeBufferPointer { base in
+            guard let start = base.baseAddress else { return }
+            var at = 0
+            let pointers = sizes.map { n -> UnsafePointer<UInt8> in defer { at += n }; return start + at }
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: sizes.count, parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &f)
+        }
+        guard let f else { return askForKey() }
+        if let format, CMFormatDescriptionEqual(format, otherFormatDescription: f), decoder != nil { return }
+        format = f
+        if let decoder { VTDecompressionSessionInvalidate(decoder) }
+        decoder = nil
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary, kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
+        VTDecompressionSessionCreate(allocator: nil, formatDescription: f, decoderSpecification: nil, imageBufferAttributes: attributes, outputCallback: nil, decompressionSessionOut: &decoder)
+        if let decoder { VTSessionSetProperty(decoder, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue) }
+    }
+
+    private func decode(_ h: rd_Header, _ body: Data) {
+        // The host counts every frame, so acknowledge also those that cannot be shown.
+        func ack() { peer?.send(kind: MSG_ACK, id: h.id, time: h.time_us) }
+        if h.flags & 1 != 0 { askedForKey = false }
+        guard let decoder, let format, !askedForKey else { askForKey(); return ack() }
+        var block: CMBlockBuffer?, sample: CMSampleBuffer?
+        let n = body.count
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: n, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: n, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr, let block,
+              body.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: n) }) == noErr else { askForKey(); return ack() }
+        var size = n
+        guard CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr, let sample else { askForKey(); return ack() }
+        let r = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [._1xRealTimePlayback], infoFlagsOut: nil) { [weak self] status, _, image, _, _ in
+            guard let self else { return }
+            if status == noErr, let image { self.onPicture(image, h.time_us) }
+            let done = nowUs()
+            self.queue.async {
+                if status != noErr { self.askForKey() } else if done > h.time_us { self.latencies.append(UInt32(clamping: done - h.time_us)) }
+                if self.latencies.count > 20_000 { self.latencies.removeFirst(10_000) }
+                ack()
+            }
+        }
+        if r != noErr { askForKey(); ack() }
+    }
+
+    func takeLatencies() -> [UInt32] { queue.sync { latencies } }
+}
+
+/// The remote screen. Shortcuts such as Command-C and Command-Q go to the other Mac while it has focus.
+final class RemoteView: NSView {
+    let viewer: Viewer
+    private let video = AVSampleBufferDisplayLayer()
+    private var picture = CGSize(width: 16, height: 10)
+    private var scroll = CGPoint.zero
+    private var place: (UInt32, UInt32) = (0, 0)
+
+    init(viewer: Viewer) {
+        self.viewer = viewer
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        video.videoGravity = .resizeAspect
+        layer?.addSublayer(video)
+        viewer.onPicture = { [weak self] image, _ in self?.show(image) }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Runs on the decoder's thread. The layer's renderer takes frames from any thread.
+    private func show(_ image: CVPixelBuffer) {
+        var f: CMFormatDescription?, s: CMSampleBuffer?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image, formatDescriptionOut: &f)
+        guard let f else { return }
+        var t = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image, formatDescription: f, sampleTiming: &t, sampleBufferOut: &s)
+        guard let s else { return }
+        if let a = CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: true) as? [NSMutableDictionary] { a.first?[kCMSampleAttachmentKey_DisplayImmediately] = true }
+        let r = video.sampleBufferRenderer
+        if r.status == .failed { r.flush() }
+        r.enqueue(s)
+        let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
+        DispatchQueue.main.async { if self.picture != size { self.picture = size; self.window?.contentAspectRatio = size } }
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        video.frame = bounds
+        CATransaction.commit()
+    }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+
+    private func send(_ kind: Int, _ e: NSEvent, code: Int = 0, clicks: Int = 0, dx: Int32 = 0, dy: Int32 = 0) {
+        if e.type != .keyDown && e.type != .keyUp && e.type != .flagsChanged {
+            let r = AVMakeRect(aspectRatio: picture, insideRect: bounds), p = convert(e.locationInWindow, from: nil)
+            guard r.width > 1, r.height > 1 else { return }
+            place = (UInt32(max(0, min(1, (p.x - r.minX) / r.width)) * 65535), UInt32(max(0, min(1, (r.maxY - p.y) / r.height)) * 65535))
+        }
+        viewer.send(rd_Input(kind: UInt32(kind), x: place.0, y: place.1, code: UInt32(code), mods: UInt32(truncatingIfNeeded: e.modifierFlags.rawValue) & 0x00ff_0000, clicks: UInt32(max(0, min(3, clicks))), dx: dx, dy: dy))
+    }
+    func releaseAll() { viewer.releaseAll(x: place.0, y: place.1) }
+
+    override func mouseMoved(with e: NSEvent) { send(IN_MOVE, e) }
+    override func mouseDragged(with e: NSEvent) { send(IN_MOVE, e) }
+    override func rightMouseDragged(with e: NSEvent) { send(IN_MOVE, e) }
+    override func otherMouseDragged(with e: NSEvent) { send(IN_MOVE, e) }
+    override func mouseDown(with e: NSEvent) { send(IN_BUTTON_DOWN, e, code: 0, clicks: e.clickCount) }
+    override func mouseUp(with e: NSEvent) { send(IN_BUTTON_UP, e, code: 0, clicks: e.clickCount) }
+    override func rightMouseDown(with e: NSEvent) { send(IN_BUTTON_DOWN, e, code: 1, clicks: e.clickCount) }
+    override func rightMouseUp(with e: NSEvent) { send(IN_BUTTON_UP, e, code: 1, clicks: e.clickCount) }
+    override func otherMouseDown(with e: NSEvent) { send(IN_BUTTON_DOWN, e, code: 2, clicks: e.clickCount) }
+    override func otherMouseUp(with e: NSEvent) { send(IN_BUTTON_UP, e, code: 2, clicks: e.clickCount) }
+    override func scrollWheel(with e: NSEvent) {
+        let k = e.hasPreciseScrollingDeltas ? 1.0 : 10.0
+        scroll.x += e.scrollingDeltaX * k; scroll.y += e.scrollingDeltaY * k
+        let dx = max(-4096, min(4096, scroll.x.rounded(.towardZero))), dy = max(-4096, min(4096, scroll.y.rounded(.towardZero)))
+        if dx == 0 && dy == 0 { return }
+        scroll.x -= dx; scroll.y -= dy
+        send(IN_SCROLL, e, dx: Int32(dx), dy: Int32(dy))
+    }
+    override func keyDown(with e: NSEvent) { send(IN_KEY_DOWN, e, code: Int(e.keyCode)) }
+    override func keyUp(with e: NSEvent) { send(IN_KEY_UP, e, code: Int(e.keyCode)) }
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard window?.isKeyWindow == true, e.type == .keyDown, e.modifierFlags.contains(.command) else { return false }
+        // AppKit sends no key-up while Command is down.
+        send(IN_KEY_DOWN, e, code: Int(e.keyCode))
+        send(IN_KEY_UP, e, code: Int(e.keyCode))
+        return true
+    }
+    override func flagsChanged(with e: NSEvent) {
+        let bits: [UInt16: NSEvent.ModifierFlags] = [54: .command, 55: .command, 56: .shift, 60: .shift, 58: .option, 61: .option, 59: .control, 62: .control, 57: .capsLock, 63: .function]
+        guard let bit = bits[e.keyCode] else { return }
+        send(e.modifierFlags.contains(bit) ? IN_KEY_DOWN : IN_KEY_UP, e, code: Int(e.keyCode))
+    }
+}

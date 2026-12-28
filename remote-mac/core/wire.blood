@@ -1,0 +1,131 @@
+/// Wire format. Everything from the network is parsed here, and refused unless it is exact.
+///
+/// Header, little endian: `u16 magic`, `u8 version`, `u8 kind`, `u32 flags`, `u32 body length`,
+/// `u32 frame id`, `u64 capture time in microseconds`.
+namespace rd
+
+pub const HEADER: u64 = 24
+pub const INPUT: u64 = 32
+priv const MAGIC_VERSION: u32 = 0x0001_5244
+pub const MAX_FRAME: u32 = 16_777_216
+
+/// Host to viewer.
+pub const CONFIG: u32 = 1
+pub const FRAME: u32 = 2
+/// Viewer to host.
+pub const ACK: u32 = 3
+pub const EVENT: u32 = 4
+pub const KEY_REQUEST: u32 = 5
+
+@repr(C) @derive(Copy)
+pub struct Header {
+    pub kind: u32
+    pub flags: u32
+    pub len: u32
+    pub id: u32
+    pub time_us: u64
+}
+
+/// `x` and `y` run from 0 to 65535 across the shared screen.
+@repr(C) @derive(Copy)
+pub struct Input {
+    pub kind: u32
+    pub x: u32
+    pub y: u32
+    /// Mouse button, or macOS virtual key code.
+    pub code: u32
+    pub mods: u32
+    pub clicks: u32
+    pub dx: i32
+    pub dy: i32
+}
+
+pub const MOVE: u32 = 1
+pub const BUTTON_DOWN: u32 = 2
+pub const BUTTON_UP: u32 = 3
+pub const KEY_DOWN: u32 = 4
+pub const KEY_UP: u32 = 5
+pub const SCROLL: u32 = 6
+
+/// Which messages each side may send, and how long their bodies may be.
+priv fn length_ok(kind: u32, from_viewer: bool, len: u32) -> bool {
+    if from_viewer {
+        return (kind == ACK && len == 0) || (kind == EVENT && len == 32) || (kind == KEY_REQUEST && len == 0)
+    }
+    (kind == CONFIG && len > 0 && len <= 4096) || (kind == FRAME && len > 0 && len <= MAX_FRAME)
+}
+
+pub fn put_header(h: Header, mut out: [u8]) -> bool {
+    if out.len() < HEADER { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, MAGIC_VERSION | (h.kind << 24))
+    std.bytes.store_u32_le_slice(mut out, 4, h.flags)
+    std.bytes.store_u32_le_slice(mut out, 8, h.len)
+    std.bytes.store_u32_le_slice(mut out, 12, h.id)
+    std.bytes.store_u32_le_slice(mut out, 16, (h.time_us & 0xffff_ffff).to_u32())
+    std.bytes.store_u32_le_slice(mut out, 20, (h.time_us >> 32).to_u32())
+    true
+}
+
+pub fn parse_header(src: [u8], from_viewer: bool, mut h: Header) -> bool {
+    if src.len() != HEADER { return false }
+    let first = std.bytes.load_u32_le(src, 0)
+    let kind = first >> 24
+    let len = std.bytes.load_u32_le(src, 8)
+    if (first & 0x00ff_ffff) != MAGIC_VERSION || !length_ok(kind, from_viewer, len) { return false }
+    h = Header {
+        kind: kind,
+        flags: std.bytes.load_u32_le(src, 4),
+        len: len,
+        id: std.bytes.load_u32_le(src, 12),
+        time_us: std.bytes.load_u64_le(src, 16),
+    }
+    true
+}
+
+/// Shift, control, option, command and the other device-independent modifier bits.
+priv const MODS: u32 = 0x00ff_0000
+priv const MAX_SCROLL: i32 = 4096
+
+pub fn input_ok(e: Input) -> bool {
+    if e.x > 65535 || e.y > 65535 || (e.mods & ~MODS) != 0 || e.clicks > 3 { return false }
+    if e.dx > MAX_SCROLL || e.dx < -MAX_SCROLL || e.dy > MAX_SCROLL || e.dy < -MAX_SCROLL { return false }
+    match e.kind {
+        1 => true,
+        2 => e.code <= 2,
+        3 => e.code <= 2,
+        4 => e.code <= 127,
+        5 => e.code <= 127,
+        6 => true,
+        _ => false,
+    }
+}
+
+pub fn put_input(e: Input, mut out: [u8]) -> bool {
+    if out.len() < INPUT || !input_ok(e) { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, e.kind)
+    std.bytes.store_u32_le_slice(mut out, 4, e.x)
+    std.bytes.store_u32_le_slice(mut out, 8, e.y)
+    std.bytes.store_u32_le_slice(mut out, 12, e.code)
+    std.bytes.store_u32_le_slice(mut out, 16, e.mods)
+    std.bytes.store_u32_le_slice(mut out, 20, e.clicks)
+    std.bytes.store_u32_le_slice(mut out, 24, e.dx.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 28, e.dy.to_u32())
+    true
+}
+
+pub fn parse_input(src: [u8], mut e: Input) -> bool {
+    if src.len() != INPUT { return false }
+    let got = Input {
+        kind: std.bytes.load_u32_le(src, 0),
+        x: std.bytes.load_u32_le(src, 4),
+        y: std.bytes.load_u32_le(src, 8),
+        code: std.bytes.load_u32_le(src, 12),
+        mods: std.bytes.load_u32_le(src, 16),
+        clicks: std.bytes.load_u32_le(src, 20),
+        dx: std.bytes.load_u32_le(src, 24).to_i32(),
+        dy: std.bytes.load_u32_le(src, 28).to_i32(),
+    }
+    if !input_ok(got) { return false }
+    e = got
+    true
+}

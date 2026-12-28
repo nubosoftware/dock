@@ -1,0 +1,79 @@
+/// Dirty-tile detection: the hot loop of a remote desktop host.
+/// A frame is BGRX. Only 64x64 tiles that changed need to be encoded and sent.
+namespace tilediff
+
+pub const TILE: u64 = 64
+
+/// True when the tile at pixel (`x0`, `y0`) differs between the two frames.
+@inline
+priv fn tile_differs(cur: [u8], prev: [u8], stride: u64, x0: u64, y0: u64, tw: u64, th: u64) -> bool {
+    let bytes = tw * 4
+    for y in 0..th {
+        let row = (y0 + y) * stride + x0 * 4
+        let i: u64 = 0
+        while i + 32 <= bytes {
+            let d = std.simd.u32x8.load(cur, row + i) ^ std.simd.u32x8.load(prev, row + i)
+            if std.simd.boolx8.bitmask(d != std.simd.u32x8.splat(0)) != 0 { return true }
+            i += 32
+        }
+        while i < bytes {
+            if cur[row + i] != prev[row + i] { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Marks each changed tile in `dirty` (row-major) and returns how many changed.
+pub fn diff(cur: [u8], prev: [u8], width: u64, height: u64, mut dirty: [u8]) -> u64 {
+    let stride = width * 4
+    let cols = (width + TILE - 1) / TILE
+    let rows = (height + TILE - 1) / TILE
+    let count: u64 = 0
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let x0 = tx * TILE
+            let y0 = ty * TILE
+            let tw = std.num.min(TILE, width - x0)
+            let th = std.num.min(TILE, height - y0)
+            let hit = tile_differs(cur, prev, stride, x0, y0, tw, th)
+            dirty[ty * cols + tx] = if hit { 1 } else { 0 }
+            if hit { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn bench_diff(changed: bool) -> u64 {
+    let w: u64 = 1920
+    let h: u64 = 1080
+    let prev = Vec.filled<u8>(w * h * 4, 37)
+    let cur = Vec.filled<u8>(w * h * 4, 37)
+    let dirty = Vec.filled<u8>(30 * 17, 0)
+    if changed {
+        for t in 0..20u64 { cur[(t * 50 * w + t * 90) * 4] = 99 }
+    }
+    let frames: u64 = 3000
+    let total: u64 = 0
+    let start = std.perf.now_ns()
+    for f in 0..frames {
+        cur[0] = (f & 1).to_u8()
+        total += diff(cur, prev, w, h, mut dirty)
+    }
+    let ns = std.perf.now_ns() - start
+    dbg_free(total)
+    ns / frames
+}
+
+priv fn dbg_free(x: u64) { let _ = x.black_box() }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        for round in 0..5u64 {
+            let idle = bench_diff(false)
+            let busy = bench_diff(true)
+            std.sys.Stdio.write_out("round ${round}: 1080p mostly-idle ${idle / 1000} us/frame, 20 changes ${busy / 1000} us/frame\n")?
+        }
+    }
+    0
+}

@@ -1,0 +1,34 @@
+/// C entry points for the app. A trap inside one returns zero, which every caller treats as a refusal.
+namespace rd.c
+
+priv fn flag(x: bool) -> u32 { if x { 1 } else { 0 } }
+
+@export("rd_put_header")
+pub fn put_header(h: rd.Header, mut out: [u8]) -> u32 { flag(rd.put_header(h, mut out)) }
+
+@export("rd_parse_header")
+pub fn parse_header(src: [u8], from_viewer: u32, mut h: rd.Header) -> u32 { flag(rd.parse_header(src, from_viewer != 0, mut h)) }
+
+@export("rd_put_input")
+pub fn put_input(e: rd.Input, mut out: [u8]) -> u32 { flag(rd.put_input(e, mut out)) }
+
+@export("rd_parse_input")
+pub fn parse_input(src: [u8], mut e: rd.Input) -> u32 { flag(rd.parse_input(src, mut e)) }
+
+@export("rd_pacer_start")
+pub fn pacer_start(bitrate: u32, mut p: rd.Pacer) { p = rd.Pacer.start(bitrate) }
+
+@export("rd_pacer_begin")
+pub fn pacer_begin(mut p: rd.Pacer) -> u32 { flag(p.begin()) }
+
+@export("rd_pacer_finish")
+pub fn pacer_finish(mut p: rd.Pacer, dropped: u32) -> u32 { p.finish(dropped != 0) }
+
+@export("rd_pacer_ack")
+pub fn pacer_ack(mut p: rd.Pacer, id: u32, captured_us: u64, now_us: u64) -> u32 { flag(p.ack(id, captured_us, now_us)) }
+
+@export("rd_held_apply")
+pub fn held_apply(mut h: rd.Held, e: rd.Input) { h.apply(e) }
+
+@export("rd_held_release")
+pub fn held_release(mut h: rd.Held, mut e: rd.Input) -> u32 { flag(h.release(mut e)) }

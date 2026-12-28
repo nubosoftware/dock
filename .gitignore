@@ -1,0 +1,10 @@
+# Build output
+build/
+
+# Local files
+.DS_Store
+node_modules/
+.env
+.env.*
+!.env.example
+.claude/settings.local.json

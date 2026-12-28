@@ -1,0 +1,21 @@
+namespace tilediff
+
+test "identical frames send nothing" {
+    let a = Vec.filled<u8>(200 * 100 * 4, 7)
+    let b = Vec.filled<u8>(200 * 100 * 4, 7)
+    let dirty = Vec.filled<u8>(8, 9)
+    assert diff(a, b, 200, 100, mut dirty) == 0
+}
+
+test "any single changed byte marks exactly its own tile" (seed: u64, mut random: std.Tape) {
+    let w: u64 = 200
+    let h: u64 = 100
+    let a = Vec.filled<u8>(w * h * 4, 7)
+    let b = Vec.filled<u8>(w * h * 4, 7)
+    let dirty = Vec.filled<u8>(8, 0)
+    let x = random.pick(w)
+    let y = random.pick(h)
+    a[(y * w + x) * 4 + random.pick(4)] = 8
+    assert diff(a, b, w, h, mut dirty) == 1
+    assert dirty[(y / 64) * 4 + x / 64] == 1
+}

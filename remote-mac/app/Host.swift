@@ -1,0 +1,398 @@
+// Shares this Mac: capture, hardware encode, send, and play back input.
+import AppKit
+import Network
+import ScreenCaptureKit
+import VideoToolbox
+
+protocol FrameSource: AnyObject {
+    var onFrame: ((CVPixelBuffer, UInt64) -> Void)? { get set }
+    var onStop: ((String) -> Void)? { get set }
+    func start()
+    func stop()
+}
+
+/// The main display, through ScreenCaptureKit. It delivers nothing while the screen does not change.
+final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStreamDelegate {
+    var onFrame: ((CVPixelBuffer, UInt64) -> Void)?
+    var onStop: ((String) -> Void)?
+    private let queue: DispatchQueue
+    private var stream: SCStream?
+    private var stopped = false
+    init(queue: DispatchQueue) { self.queue = queue }
+
+    func start() {
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
+            guard let self else { return }
+            self.queue.async {
+                if self.stopped { return }
+                let id = CGMainDisplayID()
+                guard let display = content?.displays.first(where: { $0.displayID == id }) else {
+                    self.onStop?("Cannot capture the screen: \(error?.localizedDescription ?? "no display")")
+                    return
+                }
+                let mode = CGDisplayCopyDisplayMode(id)
+                var w = mode?.pixelWidth ?? display.width, h = mode?.pixelHeight ?? display.height
+                let scale = min(1, 3840.0 / Double(max(w, h)))
+                w = Int(Double(w) * scale) & ~1; h = Int(Double(h) * scale) & ~1
+                let c = SCStreamConfiguration()
+                c.width = w; c.height = h
+                c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                c.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+                c.queueDepth = 6
+                c.showsCursor = true
+                let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: c, delegate: self)
+                do { try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue) } catch {
+                    self.onStop?("Cannot capture the screen: \(error.localizedDescription)")
+                    return
+                }
+                self.stream = s
+                s.startCapture { e in
+                    guard let e else { return }
+                    self.queue.async { self.onStop?("Cannot capture the screen: \(e.localizedDescription)") }
+                }
+            }
+        }
+    }
+
+    func stop() { stopped = true; stream?.stopCapture { _ in }; stream = nil }
+
+    func stream(_ s: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, let pixels = b.imageBuffer,
+              let info = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+              let raw = info[.status] as? Int, raw == SCFrameStatus.complete.rawValue else { return }
+        let t = CMTimeConvertScale(b.presentationTimeStamp, timescale: 1_000_000, method: .default).value
+        onFrame?(pixels, UInt64(max(0, t)))
+    }
+
+    func stream(_ s: SCStream, didStopWithError e: Error) {
+        queue.async { [weak self] in self?.onStop?("Screen sharing stopped: \(e.localizedDescription)") }
+    }
+}
+
+/// Moving test picture, so that the whole path can be measured without capturing anybody's screen.
+final class TestSource: FrameSource {
+    var onFrame: ((CVPixelBuffer, UInt64) -> Void)?
+    var onStop: ((String) -> Void)?
+    private let queue: DispatchQueue, width: Int, height: Int
+    private var timer: DispatchSourceTimer?, pool: CVPixelBufferPool?, n = 0
+    private static let pageRows = 4000
+    /// Dense made-up text: random strokes in 8x16 cells, with gaps between words. It scrolls 4 rows a frame.
+    private lazy var page: [UInt8] = {
+        var out = [UInt8](repeating: 235, count: Self.pageRows * width), seed: UInt64 = 1
+        func next() -> UInt64 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed }
+        for cy in 0..<Self.pageRows / 16 { for cx in 0..<width / 8 where next() % 6 != 0 {
+            for y in 2..<13 { let bits = next(); for x in 1..<7 where bits >> UInt64(x * 5) & 3 == 0 { out[(cy * 16 + y) * width + cx * 8 + x] = 30 } }
+        } }
+        return out
+    }()
+    init(queue: DispatchQueue, width: Int, height: Int) { self.queue = queue; self.width = width; self.height = height }
+
+    func start() {
+        CVPixelBufferPoolCreate(nil, nil, [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+        ] as CFDictionary, &pool)
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        t.schedule(deadline: .now(), repeating: .microseconds(16_667), leeway: .microseconds(200))
+        t.setEventHandler { [weak self] in self?.draw() }
+        t.resume()
+        timer = t
+    }
+    func stop() { timer?.cancel(); timer = nil }
+
+    private func draw() {
+        var out: CVPixelBuffer?
+        guard let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == 0, let b = out else { return }
+        CVPixelBufferLockBaseAddress(b, [])
+        let luma = CVPixelBufferGetBaseAddressOfPlane(b, 0)!, row = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+        for y in 0..<height { page.withUnsafeBytes { _ = memcpy(luma + y * row, $0.baseAddress! + ((y + n * 4) % Self.pageRows) * width, width) } }
+        memset(CVPixelBufferGetBaseAddressOfPlane(b, 1)!, 128, CVPixelBufferGetBytesPerRowOfPlane(b, 1) * CVPixelBufferGetHeightOfPlane(b, 1))
+        CVPixelBufferUnlockBaseAddress(b, [])
+        n += 1
+        onFrame?(b, nowUs())
+    }
+}
+
+final class Encoder {
+    private var session: VTCompressionSession?
+    private(set) var width = 0, height = 0
+    private(set) var name = "none"
+    /// The standard encoder is kept for comparison.
+    var lowLatency = true
+
+    /// Rebuilds the session when the picture size changes. True when it is ready.
+    func prepare(width w: Int, height h: Int, bitrate: UInt32) -> Bool {
+        if session != nil && w == width && h == height { return true }
+        stop()
+        let low = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true] as CFDictionary
+        for spec in lowLatency ? [low, nil] : [nil] {
+            if VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h), codecType: kCMVideoCodecType_HEVC, encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &session) == noErr { break }
+        }
+        guard let s = session else { return false }
+        width = w; height = h
+        func set(_ k: CFString, _ v: Any) { VTSessionSetProperty(s, key: k, value: v as CFTypeRef) }
+        set(kVTCompressionPropertyKey_RealTime, true)
+        set(kVTCompressionPropertyKey_AllowFrameReordering, false)
+        set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true)
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, 60)
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 36_000)
+        setBitrate(bitrate)
+        VTCompressionSessionPrepareToEncodeFrames(s)
+        var id: CFTypeRef?
+        _ = withUnsafeMutablePointer(to: &id) { VTSessionCopyProperty(s, key: kVTCompressionPropertyKey_EncoderID, allocator: nil, valueOut: $0) }
+        name = (id as? String) ?? "unknown"
+        return true
+    }
+
+    func setBitrate(_ b: UInt32) {
+        guard let session else { return }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: b as CFNumber)
+    }
+
+    func encode(_ p: CVPixelBuffer, time: UInt64, key: Bool, done: @escaping (CMSampleBuffer?) -> Void) {
+        guard let session else { return done(nil) }
+        let props = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        let r = VTCompressionSessionEncodeFrame(session, imageBuffer: p, presentationTimeStamp: CMTime(value: Int64(time), timescale: 1_000_000), duration: .invalid, frameProperties: props, infoFlagsOut: nil) { status, flags, sample in
+            done(status == noErr && !flags.contains(.frameDropped) ? sample : nil)
+        }
+        if r != noErr { done(nil) }
+    }
+
+    func stop() { if let session { VTCompressionSessionInvalidate(session) }; session = nil }
+}
+
+/// Plays the viewer's input on this Mac.
+final class InputPlayer {
+    private var held = rd_Held()
+    private let source = CGEventSource(stateID: .hidSystemState)
+    private var last = CGPoint.zero
+    let dryRun: Bool
+    private(set) var count = 0
+    init(dryRun: Bool) { self.dryRun = dryRun }
+
+    func play(_ input: rd_Input) {
+        var e = input
+        let before = held.buttons
+        rd_held_apply(&held, &e)
+        count += 1
+        if dryRun { return }
+        let b = CGDisplayBounds(CGMainDisplayID())
+        if e.kind != IN_KEY_DOWN && e.kind != IN_KEY_UP {
+            last = CGPoint(x: b.minX + Double(e.x) / 65535 * (b.width - 1), y: b.minY + Double(e.y) / 65535 * (b.height - 1))
+        }
+        let button = CGMouseButton(rawValue: e.code) ?? .left
+        let event: CGEvent?
+        switch Int(e.kind) {
+        case Int(IN_MOVE):
+            let (t, m): (CGEventType, CGMouseButton) = before & 1 != 0 ? (.leftMouseDragged, .left) : before & 2 != 0 ? (.rightMouseDragged, .right) : before & 4 != 0 ? (.otherMouseDragged, .center) : (.mouseMoved, .left)
+            event = CGEvent(mouseEventSource: source, mouseType: t, mouseCursorPosition: last, mouseButton: m)
+        case Int(IN_BUTTON_DOWN), Int(IN_BUTTON_UP):
+            let down = e.kind == IN_BUTTON_DOWN
+            let t: CGEventType = e.code == 0 ? (down ? .leftMouseDown : .leftMouseUp) : e.code == 1 ? (down ? .rightMouseDown : .rightMouseUp) : (down ? .otherMouseDown : .otherMouseUp)
+            event = CGEvent(mouseEventSource: source, mouseType: t, mouseCursorPosition: last, mouseButton: button)
+            event?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, e.clicks)))
+        case Int(IN_KEY_DOWN), Int(IN_KEY_UP):
+            event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(e.code), keyDown: e.kind == IN_KEY_DOWN)
+        case Int(IN_SCROLL):
+            event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: e.dy, wheel2: e.dx, wheel3: 0)
+        default: event = nil
+        }
+        event?.flags = CGEventFlags(rawValue: UInt64(e.mods))
+        event?.post(tap: .cghidEventTap)
+    }
+
+    /// Lets go of everything the viewer was holding.
+    func releaseAll() {
+        var e = rd_Input()
+        var copy = held
+        while rd_held_release(&copy, &e) == 1 {
+            // Stay where the pointer is.
+            let b = CGDisplayBounds(CGMainDisplayID())
+            e.x = UInt32(max(0, min(65535, (last.x - b.minX) / max(1, b.width - 1) * 65535)))
+            e.y = UInt32(max(0, min(65535, (last.y - b.minY) / max(1, b.height - 1) * 65535)))
+            play(e)
+        }
+    }
+}
+
+final class Host {
+    struct Options {
+        var code: String
+        var port: UInt16 = 0
+        var loopbackOnly = false
+        var advertise = true
+        var allowControl = true
+        var dryRunInput = false
+        var bitrate: UInt32 = 30_000_000
+        var lowLatency = true
+        var makeSource: (DispatchQueue) -> FrameSource = { ScreenSource(queue: $0) }
+    }
+    let queue = DispatchQueue(label: "blood.remote.host", qos: .userInteractive)
+    var onStatus: (String) -> Void = { _ in }
+    private let options: Options
+    private var listener: NWListener?
+    private var pending: [ObjectIdentifier: Peer] = [:]
+    private var peer: Peer?
+    private var source: FrameSource?
+    private var encoder = Encoder()
+    private var pacer = rd_Pacer()
+    private let input: InputPlayer
+    private var waiting: (CVPixelBuffer, UInt64)?
+    private var needKey = true
+    /// Encodes of an old viewer must not count for a new one.
+    private var generation = 0
+    private(set) var latencies: [UInt32] = []
+    private(set) var frames = 0, skipped = 0
+
+    init(_ o: Options) { options = o; input = InputPlayer(dryRun: o.dryRunInput); encoder.lowLatency = o.lowLatency }
+
+    func start() throws {
+        let p = secureParameters(code: options.code)
+        if options.loopbackOnly { p.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: options.port)!) }
+        else { p.includePeerToPeer = false }
+        let l = options.loopbackOnly ? try NWListener(using: p) : try NWListener(using: p, on: options.port == 0 ? .any : NWEndpoint.Port(rawValue: options.port)!)
+        if options.advertise { l.service = NWListener.Service(type: serviceType) }
+        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        l.stateUpdateHandler = { [weak self] s in
+            if case .failed(let e) = s { self?.onStatus("Cannot share: \(e.localizedDescription)") }
+            if case .ready = s { self?.onStatus("Waiting for a viewer on port \(self?.listener?.port?.rawValue ?? 0)") }
+        }
+        listener = l
+        l.start(queue: queue)
+    }
+
+    func stop() {
+        queue.sync {
+            listener?.cancel(); listener = nil
+            pending.values.forEach { $0.close("") }
+            peer?.close("")
+        }
+    }
+
+    private func accept(_ c: NWConnection) {
+        guard pending.count < 8 else { return c.cancel() }
+        let p = Peer(c, isHost: true, queue: queue)
+        let id = ObjectIdentifier(p)
+        pending[id] = p
+        // The code is proved by the time a connection is ready. Until then it can do nothing.
+        p.onReady = { [weak self, weak p] in
+            guard let self, let p else { return }
+            self.pending[id] = nil
+            self.peer?.close("")
+            self.begin(p)
+        }
+        p.onClose = { [weak self] _ in self?.pending[id] = nil }
+        queue.asyncAfter(deadline: .now() + 8) { [weak self] in self?.pending[id]?.close("") }
+        p.start()
+    }
+
+    private func begin(_ p: Peer) {
+        generation += 1
+        peer = p
+        needKey = true
+        waiting = nil
+        rd_pacer_start(options.bitrate, &pacer)
+        p.onMessage = { [weak self] h, body in self?.handle(h, body) }
+        p.onClose = { [weak self, weak p] _ in if let self, let p, self.peer === p { self.end() } }
+        let s = options.makeSource(queue)
+        s.onFrame = { [weak self] b, t in self?.offer(b, t) }
+        s.onStop = { [weak self] why in self?.onStatus(why); self?.peer?.close(why) }
+        source = s
+        s.start()
+        onStatus("A viewer is connected")
+    }
+
+    private func end() {
+        generation += 1
+        peer = nil
+        source?.stop(); source = nil
+        encoder.stop()
+        waiting = nil
+        input.releaseAll()
+        if listener != nil { onStatus("Waiting for a viewer on port \(listener?.port?.rawValue ?? 0)") }
+    }
+
+    private func handle(_ h: rd_Header, _ body: Data) {
+        switch Int(h.kind) {
+        case Int(MSG_ACK):
+            let old = pacer.bitrate, now = nowUs()
+            guard rd_pacer_ack(&pacer, h.id, h.time_us, now) == 1 else { return }
+            latencies.append(UInt32(clamping: now - h.time_us))
+            if latencies.count > 20_000 { latencies.removeFirst(10_000) }
+            if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate) }
+            pump()
+        case Int(MSG_EVENT):
+            guard options.allowControl else { return }
+            var e = rd_Input()
+            if body.withUnsafeBytes({ rd_parse_input($0.bindMemory(to: UInt8.self).baseAddress, body.count, &e) }) == 1 { input.play(e) }
+        case Int(MSG_KEY_REQUEST):
+            needKey = true
+            pump()
+        default: break
+        }
+    }
+
+    /// Keeps only the newest picture. An older one that could not be sent yet is replaced.
+    private func offer(_ b: CVPixelBuffer, _ t: UInt64) {
+        if waiting != nil { skipped += 1 }
+        waiting = (b, t)
+        pump()
+    }
+
+    private func pump() {
+        guard let (b, t) = waiting, peer != nil else { return }
+        let old = (encoder.width, encoder.height)
+        let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b)
+        guard rd_pacer_begin(&pacer) == 1 else { return }
+        waiting = nil
+        guard encoder.prepare(width: w, height: h, bitrate: pacer.bitrate) else {
+            _ = rd_pacer_finish(&pacer, 1)
+            onStatus("The video encoder could not start")
+            peer?.close("")
+            return
+        }
+        if old != (w, h) { needKey = true }
+        let key = needKey, g = generation
+        needKey = false
+        encoder.encode(b, time: t, key: key) { [weak self] sample in
+            guard let self else { return }
+            self.queue.async { if self.generation == g { self.encoded(sample, time: t, wasKey: key) } }
+        }
+    }
+
+    private func encoded(_ sample: CMSampleBuffer?, time: UInt64, wasKey: Bool) {
+        guard let sample, let block = sample.dataBuffer, let peer else {
+            _ = rd_pacer_finish(&pacer, 1)
+            if wasKey { needKey = true }
+            return pump()
+        }
+        let notSync = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
+        if !notSync, let f = sample.formatDescription { peer.send(kind: MSG_CONFIG, body: Self.parameterSets(f)) }
+        var data = Data(count: block.dataLength)
+        let copied = data.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: block.dataLength, destination: $0.baseAddress!) }
+        let id = rd_pacer_finish(&pacer, copied == noErr ? 0 : 1)
+        guard id != 0 else { needKey = true; return pump() }
+        frames += 1
+        peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: id, time: time, body: data)
+        pump()
+    }
+
+    /// The decoder's setup data: each HEVC parameter set after its length in two bytes.
+    private static func parameterSets(_ f: CMFormatDescription) -> Data {
+        var out = Data(), count = 0
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(f, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+        for i in 0..<count {
+            var p: UnsafePointer<UInt8>?, n = 0
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(f, parameterSetIndex: i, parameterSetPointerOut: &p, parameterSetSizeOut: &n, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+            guard let p, n < 65536 else { continue }
+            out.append(contentsOf: [UInt8(n >> 8), UInt8(n & 255)])
+            out.append(p, count: n)
+        }
+        return out
+    }
+
+    func snapshot() -> (frames: Int, skipped: Int, bitrate: UInt32, inputs: Int, bytes: Int, encoder: String, latencies: [UInt32]) {
+        queue.sync { (frames, skipped, pacer.bitrate, input.count, peer?.bytesSent ?? 0, encoder.name, latencies) }
+    }
+}
