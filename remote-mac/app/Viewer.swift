@@ -132,6 +132,9 @@ final class RemoteView: NSView {
     let viewer: Viewer
     private let video = AVSampleBufferDisplayLayer()
     private var picture = CGSize(width: 16, height: 10)
+    private var last: CVPixelBuffer?
+    private var shownInWindow = false
+    private let note = NSTextField(labelWithString: "Connected. Waiting for the picture…")
     private var scroll = CGPoint.zero
     private var place: (UInt32, UInt32) = (0, 0)
     /// The host's pointer, drawn here only when this Mac's own pointer does not stand for it.
@@ -150,6 +153,10 @@ final class RemoteView: NSView {
         layer?.addSublayer(video)
         drawn.isHidden = true
         layer?.addSublayer(drawn)
+        note.textColor = .lightGray
+        note.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(note)
+        NSLayoutConstraint.activate([note.centerXAnchor.constraint(equalTo: centerXAnchor), note.centerYAnchor.constraint(equalTo: centerYAnchor)])
         viewer.onPointer = { [weak self] p, _ in DispatchQueue.main.async { self?.hostMoved(p) } }
         viewer.onShape = { [weak self] image, s in DispatchQueue.main.async { self?.shapeChanged(image, s) } }
         viewer.onPicture = { [weak self] image, _ in self?.show(image) }
@@ -169,8 +176,22 @@ final class RemoteView: NSView {
         if r.status == .failed { r.flush() }
         r.enqueue(s)
         let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
-        DispatchQueue.main.async { if self.picture != size { self.picture = size; self.window?.contentAspectRatio = size; self.placePointer(); self.updateCursor() } }
+        DispatchQueue.main.async {
+            self.last = image
+            self.note.isHidden = true
+            self.showLastInWindow()
+            if self.picture != size { self.picture = size; self.window?.contentAspectRatio = size; self.placePointer(); self.updateCursor() }
+        }
     }
+
+    /// The first picture can come before the window, and a still screen sends no second one.
+    private func showLastInWindow() {
+        guard let window, let last, !shownInWindow else { return }
+        shownInWindow = true
+        window.contentAspectRatio = CGSize(width: CVPixelBufferGetWidth(last), height: CVPixelBufferGetHeight(last))
+        show(last)
+    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); showLastInWindow() }
 
     override func layout() {
         super.layout()

@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")"
 BLOOD=${BLOOD:-$HOME/.blood/bin/blood}
 APP="build/Blood Remote.app"
+# A new bundle, so that a running copy is not changed underneath.
+rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 (cd core && "$BLOOD" build rd --emit staticlib --opt 3 --emit-header ../build/rd_core.h -o ../build/librd_core.a)
 swiftc -O -swift-version 5 -target arm64-apple-macos15.0 -import-objc-header app/Bridge.h app/*.swift build/librd_core.a -o "$APP/Contents/MacOS/BloodRemote"

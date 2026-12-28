@@ -246,6 +246,9 @@ final class Host {
     private var pacer = rd_Pacer()
     private let input: InputPlayer
     private var waiting: (CVPixelBuffer, UInt64)?
+    /// The newest picture, to send again when the screen is still and one got lost.
+    private var latest: CVPixelBuffer?
+    private var lastTime: UInt64 = 0
     private var needKey = true
     /// Encodes of an old viewer must not count for a new one.
     private var generation = 0
@@ -298,7 +301,7 @@ final class Host {
         generation += 1
         peer = p
         needKey = true
-        waiting = nil
+        waiting = nil; latest = nil
         rd_pacer_start(options.bitrate, &pacer)
         p.onMessage = { [weak self] h, body in self?.handle(h, body) }
         p.onClose = { [weak self, weak p] _ in if let self, let p, self.peer === p { self.end() } }
@@ -318,7 +321,7 @@ final class Host {
         source?.stop(); source = nil
         pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
         encoder.stop()
-        waiting = nil
+        waiting = nil; latest = nil
         input.releaseAll()
         if listener != nil { onStatus("Waiting for a viewer on port \(listener?.port?.rawValue ?? 0)") }
     }
@@ -375,7 +378,7 @@ final class Host {
             }
         case Int(MSG_KEY_REQUEST):
             needKey = true
-            pump()
+            sendAgain()
         default: break
         }
     }
@@ -384,11 +387,23 @@ final class Host {
     private func offer(_ b: CVPixelBuffer, _ t: UInt64) {
         if waiting != nil { skipped += 1 }
         waiting = (b, t)
+        latest = b
         pump()
     }
 
+    /// A still screen gives no new picture, so a lost one would never be replaced.
+    private func sendAgain() {
+        if waiting == nil, let latest { waiting = (latest, nowUs()) }
+        pump()
+    }
+    /// After a pause, so that an encoder that keeps failing does not keep the processor busy.
+    private func sendAgainSoon() {
+        let g = generation
+        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in if let self, self.generation == g { self.sendAgain() } }
+    }
+
     private func pump() {
-        guard let (b, t) = waiting, peer != nil else { return }
+        guard let (b, captured) = waiting, peer != nil else { return }
         let old = (encoder.width, encoder.height)
         let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b)
         guard rd_pacer_begin(&pacer) == 1 else { return }
@@ -400,6 +415,9 @@ final class Host {
             return
         }
         if old != (w, h) { needKey = true }
+        // The encoder needs rising times, and a picture sent again has a newer time than its capture.
+        let t = max(captured, lastTime + 1)
+        lastTime = t
         let key = needKey, g = generation
         needKey = false
         encoder.encode(b, time: t, key: key) { [weak self] sample in
@@ -412,14 +430,14 @@ final class Host {
         guard let sample, let block = sample.dataBuffer, let peer else {
             _ = rd_pacer_finish(&pacer, 1)
             if wasKey { needKey = true }
-            return pump()
+            return sendAgainSoon()
         }
         let notSync = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
         if !notSync, let f = sample.formatDescription { peer.send(kind: MSG_CONFIG, body: Self.parameterSets(f)) }
         var data = Data(count: block.dataLength)
         let copied = data.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: block.dataLength, destination: $0.baseAddress!) }
         let id = rd_pacer_finish(&pacer, copied == noErr ? 0 : 1)
-        guard id != 0 else { needKey = true; return pump() }
+        guard id != 0 else { needKey = true; return sendAgainSoon() }
         frames += 1
         peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: id, time: time, body: data)
         pump()

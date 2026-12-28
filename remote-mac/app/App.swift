@@ -10,6 +10,17 @@ struct Found: Identifiable, Hashable {
     var id: String { name }
 }
 
+/// Reads 192.168.1.20:5000. A colon or comma typed for a dot is understood when the rest is a whole IPv4 address.
+func parseAddress(_ text: String) -> NWEndpoint? {
+    let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let colon = t.lastIndex(of: ":"), let n = UInt16(t[t.index(after: colon)...]), n > 0, let port = NWEndpoint.Port(rawValue: n) else { return nil }
+    let name = String(t[..<colon])
+    let dotted = name.map { $0 == ":" || $0 == "," ? "." : String($0) }.joined()
+    if dotted.split(separator: ".", omittingEmptySubsequences: false).count == 4, let ip = IPv4Address(dotted) { return .hostPort(host: .ipv4(ip), port: port) }
+    guard !name.isEmpty, name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }), name.contains(where: \.isLetter) else { return nil }
+    return .hostPort(host: .name(name, nil), port: port)
+}
+
 final class Model: ObservableObject {
     @Published var sharing = false
     @Published var allowControl = true
@@ -20,6 +31,7 @@ final class Model: ObservableObject {
     @Published var address = ""
     @Published var enteredCode = ""
     @Published var viewStatus = ""
+    @Published var viewFailed = false
     @Published var connecting = false
     private var host: Host?
     private var browser: NWBrowser?
@@ -64,25 +76,30 @@ final class Model: ObservableObject {
 
     func stopSharing() { host?.stop(); host = nil; sharing = false; code = ""; hostStatus = "" }
 
+    private func fail(_ why: String) { viewStatus = why; viewFailed = !why.isEmpty }
+
     func connect() {
-        guard let c = PairingCode.normalize(enteredCode) else { viewStatus = "Enter the 20 characters shown on the other Mac."; return }
+        viewer?.close(); viewer = nil
+        window?.delegate = nil; window?.close(); window = nil
+        guard let c = PairingCode.normalize(enteredCode) else { return fail("Enter the 20 characters shown on the other Mac.") }
         var target = found.first { $0.name == chosen }?.endpoint
         if !address.isEmpty {
-            let parts = address.split(separator: ":")
-            guard parts.count == 2, let n = UInt16(parts[1]), let port = NWEndpoint.Port(rawValue: n) else { viewStatus = "Write the address as 192.168.1.20:port."; return }
-            target = .hostPort(host: NWEndpoint.Host(String(parts[0])), port: port)
+            guard let a = parseAddress(address) else { return fail("Write the address as 192.168.1.20:port, or clear it and choose a Mac.") }
+            target = a
         }
-        guard let target else { viewStatus = "Choose a Mac or enter its address."; return }
+        guard let target else { return fail("Choose a Mac or enter its address.") }
         connecting = true
-        viewStatus = "Connecting…"
+        viewStatus = "Connecting…"; viewFailed = false
         let v = Viewer()
         viewer = v
-        v.onConnected = { [weak self] in DispatchQueue.main.async { self?.open(v) } }
+        // Made before connecting, so that it misses nothing.
+        let view = RemoteView(viewer: v)
+        v.onConnected = { [weak self] in DispatchQueue.main.async { if self?.viewer === v { self?.open(v, view) } } }
         v.onClosed = { [weak self] why in
             DispatchQueue.main.async {
                 guard let self, self.viewer === v else { return }
                 self.connecting = false
-                self.viewStatus = why
+                self.fail(why)
                 self.viewer = nil
                 self.window?.delegate = nil
                 self.window?.close()
@@ -92,11 +109,10 @@ final class Model: ObservableObject {
         v.connect(to: target, code: c)
     }
 
-    private func open(_ v: Viewer) {
+    private func open(_ v: Viewer, _ view: RemoteView) {
         connecting = false
         viewStatus = "Connected"
         enteredCode = ""
-        let view = RemoteView(viewer: v)
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = chosen.isEmpty ? "Remote Mac" : chosen
         w.isReleasedWhenClosed = false
@@ -141,7 +157,7 @@ struct MainView: View {
                 TextField("Or address", text: $m.address, prompt: Text("192.168.1.20:port"))
                 TextField("Pairing code", text: $m.enteredCode).onSubmit { m.connect() }
                 HStack {
-                    Text(m.viewStatus).foregroundStyle(.secondary)
+                    Text(m.viewStatus).foregroundStyle(m.viewFailed ? Color.red : Color.secondary)
                     Spacer()
                     Button("Connect") { m.connect() }.keyboardShortcut(.defaultAction).disabled(m.connecting)
                 }
