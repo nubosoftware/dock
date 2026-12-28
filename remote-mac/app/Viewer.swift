@@ -18,18 +18,25 @@ final class Viewer {
     private var askedForKey = false
     private(set) var latencies: [UInt32] = []
 
-    func connect(to endpoint: NWEndpoint, code: String) {
+    private var heard = false
+
+    /// Connects only if the other side proves `hostKey`.
+    func connect(to endpoint: NWEndpoint, identity: Identity, hostKey: Data) {
         queue.async { [self] in
-            let p = Peer(NWConnection(to: endpoint, using: secureParameters(code: code)), isHost: false, queue: queue)
+            let p = Peer(NWConnection(to: endpoint, using: trustedParameters(identity) { $0 == hostKey }), isHost: false, queue: queue, refused: "That is not the Mac you paired with, or it no longer trusts this one. Pair again if you expected this.")
             peer = p
-            p.onReady = { [weak self] in self?.onConnected() }
-            p.onMessage = { [weak self] h, b in self?.handle(h, b) }
+            // In TLS 1.3 this side is ready before the host has decided. The host's first message shows that it agreed.
+            p.onMessage = { [weak self] h, b in
+                guard let self else { return }
+                if !self.heard { self.heard = true; self.onConnected() }
+                self.handle(h, b)
+            }
             p.onClose = { [weak self] why in
                 guard let self else { return }
                 if let d = self.decoder { VTDecompressionSessionInvalidate(d) }
                 self.decoder = nil
                 self.peer = nil
-                self.onClosed(why)
+                self.onClosed(self.heard || why != "The other Mac disconnected." ? why : "The other Mac refused. It may no longer trust this one. Pair again if you expected this.")
             }
             p.start()
         }

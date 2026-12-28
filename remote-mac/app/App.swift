@@ -7,114 +7,282 @@ import SwiftUI
 struct Found: Identifiable, Hashable {
     let name: String
     let endpoint: NWEndpoint
-    var id: String { name }
+    /// The device ID a sharing Mac announces. Only a hint: the connection checks the key.
+    let device: String?
+    var id: String { "\(name) \(endpoint)" }
 }
 
-/// Reads 192.168.1.20:5000. A colon or comma typed for a dot is understood when the rest is a whole IPv4 address.
-func parseAddress(_ text: String) -> NWEndpoint? {
+/// Reads 192.168.1.20 or 192.168.1.20:5000. A colon or comma typed for a dot is understood when the result is a whole IPv4 address.
+func parseAddress(_ text: String, defaultPort: UInt16) -> NWEndpoint? {
     let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let colon = t.lastIndex(of: ":"), let n = UInt16(t[t.index(after: colon)...]), n > 0, let port = NWEndpoint.Port(rawValue: n) else { return nil }
-    let name = String(t[..<colon])
-    let dotted = name.map { $0 == ":" || $0 == "," ? "." : String($0) }.joined()
-    if dotted.split(separator: ".", omittingEmptySubsequences: false).count == 4, let ip = IPv4Address(dotted) { return .hostPort(host: .ipv4(ip), port: port) }
-    guard !name.isEmpty, name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }), name.contains(where: \.isLetter) else { return nil }
-    return .hostPort(host: .name(name, nil), port: port)
+    func host(_ name: String) -> NWEndpoint.Host? {
+        let dotted = name.map { $0 == ":" || $0 == "," ? "." : String($0) }.joined()
+        if dotted.split(separator: ".", omittingEmptySubsequences: false).count == 4, let ip = IPv4Address(dotted) { return .ipv4(ip) }
+        guard name.contains(where: \.isLetter), name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }) else { return nil }
+        return .name(name, nil)
+    }
+    if let colon = t.lastIndex(of: ":"), let n = UInt16(t[t.index(after: colon)...]), n > 0, let h = host(String(t[..<colon])) { return .hostPort(host: h, port: NWEndpoint.Port(rawValue: n)!) }
+    return host(t).map { .hostPort(host: $0, port: NWEndpoint.Port(rawValue: defaultPort)!) }
+}
+
+enum Removal { case viewer(Device), host(Device), fromAccount(AccountDevice)
+    var name: String { switch self { case .viewer(let d), .host(let d): return d.name; case .fromAccount(let d): return d.name } }
 }
 
 final class Model: ObservableObject {
     @Published var sharing = false
-    @Published var allowControl = true
-    @Published var code = ""
+    @Published var allowControl = UserDefaults.standard.object(forKey: "allowControl") as? Bool ?? true
     @Published var hostStatus = ""
-    @Published var found: [Found] = []
-    @Published var chosen: String = ""
+    /// Shown while a new Mac may pair.
+    @Published var code = ""
+    @Published var pairStatus = ""
+    @Published var viewers: [Device] = []
+    @Published var hosts: [Device] = []
+    @Published var sharingNow: [Found] = []
+    @Published var pairingNow: [Found] = []
+    @Published var chosen = ""
     @Published var address = ""
     @Published var enteredCode = ""
     @Published var viewStatus = ""
     @Published var viewFailed = false
     @Published var connecting = false
-    private var host: Host?
-    private var browser: NWBrowser?
-    private var viewer: Viewer?
+    /// Waiting for the user to confirm.
+    @Published var removing: Removal?
+    @Published var server = UserDefaults.standard.string(forKey: "server") ?? ""
+    @Published var accountState = Account.State.signedOut
+    @Published var accountStatus = ""
+    @Published var accountDevices: [AccountDevice] = []
+    private var account: Account?
+    /// The Mac on screen.
+    private var viewing: Data?
+    private(set) var trust: Trust?
+    private var host: Host?, pairing: PairingHost?
+    private var browsers: [NWBrowser] = []
+    /// For testing the relay on a network where a direct connection works.
+    @Published var alwaysRelay = UserDefaults.standard.bool(forKey: "alwaysRelay") { didSet { UserDefaults.standard.set(alwaysRelay, forKey: "alwaysRelay") } }
+    private var relayHost: RelayHost?
+    private var connector: Connector?
     private var window: NSWindow?
     private var closer: WindowCloser?
 
-    func browse() {
-        let b = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: .tcp)
-        b.browseResultsChangedHandler = { [weak self] results, _ in
-            let list = results.compactMap { r -> Found? in
-                if case .service(let name, _, _, _) = r.endpoint { return Found(name: name, endpoint: r.endpoint) }
-                return nil
-            }.sorted { $0.name < $1.name }
-            DispatchQueue.main.async {
-                self?.found = list
-                if self?.chosen == "" { self?.chosen = list.first?.name ?? "" }
-            }
+    func open() {
+        if trust != nil { return }
+        do { trust = try Trust(vault: KeychainVault()) } catch { hostStatus = error.localizedDescription; return fail(error.localizedDescription) }
+        relayHost = RelayHost(trust: trust!)
+        relayHost?.host = { [weak self] in self?.host }
+        refresh()
+        browse(serviceType) { [weak self] in self?.sharingNow = $0 }
+        browse(pairingType) { [weak self] list in
+            guard let self else { return }
+            self.pairingNow = list
+            if !list.contains(where: { $0.id == self.chosen }) { self.chosen = list.first?.id ?? "" }
         }
-        b.start(queue: .main)
-        browser = b
+        if UserDefaults.standard.bool(forKey: "signedIn"), let a = makeAccount() { a.connect() }
+        // As it was when the app was last open.
+        if UserDefaults.standard.bool(forKey: "sharing") { startSharing() }
     }
 
+    private func refresh() { viewers = trust?.viewers ?? []; hosts = trust?.hosts ?? [] }
+
+    private func browse(_ type: String, _ update: @escaping ([Found]) -> Void) {
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: type, domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { results, _ in
+            update(results.compactMap { r -> Found? in
+                guard case .service(let name, _, _, _) = r.endpoint else { return nil }
+                var device: String?
+                if case .bonjour(let text) = r.metadata { device = text["id"] }
+                return Found(name: name, endpoint: r.endpoint, device: device)
+            }.sorted { $0.name < $1.name })
+        }
+        b.start(queue: .main)
+        browsers.append(b)
+    }
+
+    // The account
+
+    private func makeAccount() -> Account? {
+        guard let trust else { return nil }
+        guard let origin = serverOrigin(server) else { accountStatus = "Write the server as https://remote.example.com."; return nil }
+        if let account, account.origin == origin { return account }
+        account?.onChange = {}; account?.disconnect()
+        UserDefaults.standard.set(origin, forKey: "server")
+        server = origin
+        let a = Account(origin: origin, trust: trust)
+        a.onChange = { [weak self, weak a] in
+            guard let self, let a else { return }
+            self.accountState = a.state; self.accountStatus = a.problem; self.accountDevices = a.devices
+        }
+        a.onSignedIn = { UserDefaults.standard.set($0, forKey: "signedIn") }
+        a.onRevoked = { [weak self] in self?.revoked($0) }
+        a.onPush = { [weak self, weak a] m in
+            guard let self, let a else { return }
+            switch m["type"] as? String {
+            case "session.offer": self.relayHost?.offer(m, account: a)
+            case "session.rejected": self.connector?.rejected(m)
+            default: break
+            }
+        }
+        account = a
+        return a
+    }
+
+    func signIn(_ provider: String) { makeAccount()?.signIn(provider: provider) { NSWorkspace.shared.open($0) } }
+    func cancelSignIn() { account?.cancelSignIn() }
+    func reconnect() { account?.connect() }
+    func signOut() {
+        account?.disconnect()
+        UserDefaults.standard.set(false, forKey: "signedIn")
+        accountStatus = "Signed out here. This Mac stays listed on the account until it is removed from another Mac."
+    }
+
+    /// The account took these devices away. Ends their sessions in both directions.
+    private func revoked(_ ids: [String]) {
+        guard let keys = trust?.revoke(ids), !keys.isEmpty else { return }
+        keys.forEach { host?.dismiss($0) }
+        if let viewing, keys.contains(viewing) { connector?.cancel() }
+        refresh()
+    }
+
+    func removeFromAccount(_ d: AccountDevice) {
+        account?.revoke(d.id) { [weak self] why in if let why { self?.accountStatus = why } }
+    }
+
+    // Sharing this Mac
+
     func startSharing() {
+        guard let trust, host == nil else { return }
+        UserDefaults.standard.set(true, forKey: "sharing")
+        UserDefaults.standard.set(allowControl, forKey: "allowControl")
         if !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess()
             hostStatus = "Allow Blood Remote under Privacy & Security > Screen & System Audio Recording, then open it again."
-            sharing = false
             return
         }
         if allowControl && !AXIsProcessTrusted() {
             AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
-            hostStatus = "To allow control, turn on Blood Remote under Privacy & Security > Accessibility. Or turn control off."
-            sharing = false
+            hostStatus = "To allow control, turn on Blood Remote under Privacy & Security > Accessibility, then share again. Or turn control off."
             return
         }
-        code = PairingCode.make()
-        let h = Host(.init(code: PairingCode.normalize(code)!, allowControl: allowControl))
+        let h = Host(.init(identity: trust.identity, trusted: { trust.viewer($0)?.name }, port: sharingPort, allowControl: allowControl))
         h.onStatus = { [weak self] s in DispatchQueue.main.async { self?.hostStatus = s } }
-        do { try h.start(); host = h; sharing = true } catch { hostStatus = "Cannot share: \(error.localizedDescription)"; sharing = false }
+        h.onOpen = { [weak self, weak h] port in
+            DispatchQueue.main.async {
+                guard let self, let h, self.host === h, self.viewers.isEmpty, self.pairing == nil else { return }
+                self.showCode(port)
+            }
+        }
+        do { try h.start(); host = h; sharing = true } catch { hostStatus = "Cannot share: \(error.localizedDescription)" }
     }
 
-    func stopSharing() { host?.stop(); host = nil; sharing = false; code = ""; hostStatus = "" }
+    func stopSharing() {
+        UserDefaults.standard.set(false, forKey: "sharing")
+        hideCode()
+        relayHost?.stop()
+        host?.stop(); host = nil
+        sharing = false; hostStatus = ""; pairStatus = ""
+    }
+
+    func showCode() { if let host { host.queue.async { let port = host.port; DispatchQueue.main.async { self.showCode(port) } } } }
+
+    private func showCode(_ port: UInt16) {
+        guard let trust, host != nil else { return }
+        hideCode()
+        pairStatus = ""
+        var mine: PairingHost?
+        let p = PairingHost(trust: trust, sharingPort: port) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.pairing === mine else { return }
+                self.pairing = nil; self.code = ""; mine = nil
+                switch result {
+                case .success(let d): self.pairStatus = "Paired with \(d.name)."
+                case .failure(let e): self.pairStatus = e.localizedDescription
+                case nil: self.pairStatus = "The code ran out."
+                }
+                self.refresh()
+            }
+        }
+        mine = p
+        do { try p.start(); pairing = p; code = p.code } catch { pairStatus = "Cannot pair: \(error.localizedDescription)" }
+    }
+
+    func hideCode() { let p = pairing; pairing = nil; code = ""; p?.stop() }
+
+    func remove(viewer d: Device) {
+        do { try trust?.removeViewer(d.key); host?.dismiss(d.key) } catch { pairStatus = error.localizedDescription }
+        refresh()
+    }
+
+    // Controlling another Mac
 
     private func fail(_ why: String) { viewStatus = why; viewFailed = !why.isEmpty }
 
-    func connect() {
-        viewer?.close(); viewer = nil
-        window?.delegate = nil; window?.close(); window = nil
-        guard let c = PairingCode.normalize(enteredCode) else { return fail("Enter the 20 characters shown on the other Mac.") }
-        var target = found.first { $0.name == chosen }?.endpoint
-        if !address.isEmpty {
-            guard let a = parseAddress(address) else { return fail("Write the address as 192.168.1.20:port, or clear it and choose a Mac.") }
-            target = a
-        }
-        guard let target else { return fail("Choose a Mac or enter its address.") }
-        connecting = true
-        viewStatus = "Connecting…"; viewFailed = false
-        let v = Viewer()
-        viewer = v
-        // Made before connecting, so that it misses nothing.
-        let view = RemoteView(viewer: v)
-        v.onConnected = { [weak self] in DispatchQueue.main.async { if self?.viewer === v { self?.open(v, view) } } }
-        v.onClosed = { [weak self] why in
-            DispatchQueue.main.async {
-                guard let self, self.viewer === v else { return }
-                self.connecting = false
-                self.fail(why)
-                self.viewer = nil
-                self.window?.delegate = nil
-                self.window?.close()
-                self.window = nil
-            }
-        }
-        v.connect(to: target, code: c)
+    func remove(host d: Device) {
+        do { try trust?.removeHost(d.key) } catch { fail(error.localizedDescription) }
+        refresh()
     }
 
-    private func open(_ v: Viewer, _ view: RemoteView) {
+    func whereabouts(_ d: Device) -> String {
+        if sharingNow.contains(where: { $0.device == d.id }) { return "Sharing now" }
+        return accountDevices.contains { $0.id == d.id && $0.online } ? "Online, reachable through the relay when sharing" : "Not found"
+    }
+    /// Computers of the account that this Mac has not paired with. The account alone gives no access.
+    var unpaired: [AccountDevice] { accountDevices.filter { d in d.canHost && !hosts.contains { $0.key == d.key } } }
+
+    func pairWithEntered() {
+        guard let trust, let c = PairingCode.normalize(enteredCode) else { return fail("Enter the 20 characters shown on the other Mac.") }
+        var target = pairingNow.first { $0.id == chosen }?.endpoint
+        if !address.trimmingCharacters(in: .whitespaces).isEmpty {
+            guard let a = parseAddress(address, defaultPort: pairingPort) else { return fail("Write the address as 192.168.1.20, or clear it and choose a Mac.") }
+            target = a
+        }
+        guard let target else { return fail("No Mac is showing a code. Turn on sharing there, or enter its address.") }
+        connecting = true
+        viewStatus = "Pairing…"; viewFailed = false
+        pair(with: target, code: c, trust: trust) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.connecting = false
+                self.refresh()
+                switch result {
+                case .success(let d): self.enteredCode = ""; self.address = ""; self.connect(d)
+                case .failure(let e): self.fail(e.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func connect(_ d: Device) {
+        connector?.onEnd = { _ in }; connector?.cancel(); connector = nil
+        window?.delegate = nil; window?.close(); window = nil
+        var target = sharingNow.first { $0.device == d.id }?.endpoint
+        if target == nil, let a = d.address, let port = NWEndpoint.Port(rawValue: d.port ?? sharingPort) { target = .hostPort(host: NWEndpoint.Host(a), port: port) }
+        guard let trust else { return }
+        connecting = true; viewFailed = false
+        let c = Connector(to: d, direct: target, trust: trust, account: account, alwaysRelay: alwaysRelay)
+        connector = c; viewing = d.key
+        var view: RemoteView?
+        c.prepare = { view = RemoteView(viewer: $0) }
+        c.onStatus = { [weak self] in self?.viewStatus = $0 }
+        c.onConnected = { [weak self, weak c] v, route in if let self, let c, self.connector === c, let view { self.show(view, v, d.name, route) } }
+        c.onEnd = { [weak self, weak c] why in
+            guard let self, let c, self.connector === c else { return }
+            self.connecting = false
+            self.fail(why)
+            self.connector = nil; self.viewing = nil
+            view = nil
+            self.window?.delegate = nil
+            self.window?.close()
+            self.window = nil
+        }
+        c.start()
+    }
+
+    private func show(_ view: RemoteView, _ v: Viewer, _ name: String, _ route: Route) {
         connecting = false
-        viewStatus = "Connected"
-        enteredCode = ""
+        viewStatus = "Connected to \(name) (\(route.rawValue))"
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        w.title = chosen.isEmpty ? "Remote Mac" : chosen
+        w.title = name
+        w.subtitle = route.rawValue
         w.isReleasedWhenClosed = false
         w.collectionBehavior = [.fullScreenPrimary]
         w.contentView = view
@@ -137,35 +305,110 @@ final class WindowCloser: NSObject, NSWindowDelegate {
 
 struct MainView: View {
     @StateObject var m = Model()
+
     var body: some View {
         Form {
             Section("Share this Mac") {
-                Toggle("Let another Mac see this screen", isOn: Binding(get: { m.sharing }, set: { $0 ? m.startSharing() : m.stopSharing() }))
+                Toggle("Let paired Macs see this screen", isOn: Binding(get: { m.sharing }, set: { $0 ? m.startSharing() : m.stopSharing() }))
                 Toggle("Also allow mouse and keyboard control", isOn: $m.allowControl).disabled(m.sharing)
-                if m.sharing {
+                if !m.hostStatus.isEmpty { Text(m.hostStatus).foregroundStyle(.secondary) }
+                ForEach(m.viewers) { d in
                     HStack {
-                        Text(m.code).font(.system(.title3, design: .monospaced)).textSelection(.enabled)
+                        Label(d.name, systemImage: "laptopcomputer")
                         Spacer()
-                        Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(m.code, forType: .string) }
+                        Button("Remove") { m.removing = .viewer(d) }
                     }
                 }
-                if !m.hostStatus.isEmpty { Text(m.hostStatus).foregroundStyle(.secondary) }
-            }
-            Section("Connect to another Mac") {
-                if m.found.isEmpty { Text("Looking for Macs that are sharing…").foregroundStyle(.secondary) }
-                else { Picker("Mac", selection: $m.chosen) { ForEach(m.found) { Text($0.name).tag($0.name) } } }
-                TextField("Or address", text: $m.address, prompt: Text("192.168.1.20:port"))
-                TextField("Pairing code", text: $m.enteredCode).onSubmit { m.connect() }
-                HStack {
-                    Text(m.viewStatus).foregroundStyle(m.viewFailed ? Color.red : Color.secondary)
-                    Spacer()
-                    Button("Connect") { m.connect() }.keyboardShortcut(.defaultAction).disabled(m.connecting)
+                if m.sharing {
+                    if m.code.isEmpty { Button("Pair another Mac…") { m.showCode() } } else {
+                        HStack {
+                            Text(m.code).font(.system(.title3, design: .monospaced)).textSelection(.enabled)
+                            Spacer()
+                            Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(m.code, forType: .string) }
+                            Button("Cancel") { m.hideCode() }
+                        }
+                        Text("Enter this code on the other Mac. It works once, for 10 minutes. That Mac can then connect whenever this one is sharing.").font(.callout).foregroundStyle(.secondary)
+                    }
                 }
+                if !m.pairStatus.isEmpty { Text(m.pairStatus).foregroundStyle(.secondary) }
+            }
+            Section("My Macs") {
+                if m.hosts.isEmpty { Text("Pair with a Mac below to control it from here.").foregroundStyle(.secondary) }
+                ForEach(m.hosts) { d in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(d.name)
+                            Text([m.whereabouts(d), d.address].compactMap { $0 }.joined(separator: " · ")).font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Remove") { m.removing = .host(d) }
+                        Button("Connect") { m.connect(d) }.buttonStyle(.borderedProminent).disabled(m.connecting)
+                    }
+                }
+                ForEach(m.unpaired) { d in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(d.name)
+                            Text("\(d.online ? "Online" : "Offline") · Pair first to connect").font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if d.own { Button("Remove from Account") { m.removing = .fromAccount(d) } }
+                    }
+                }
+                if !m.viewStatus.isEmpty { Text(m.viewStatus).foregroundStyle(m.viewFailed ? Color.red : Color.secondary) }
+            }
+            Section("Add a Mac") {
+                if m.pairingNow.isEmpty { Text("Looking for Macs that show a pairing code…").foregroundStyle(.secondary) }
+                else { Picker("Mac", selection: $m.chosen) { ForEach(m.pairingNow) { Text($0.name).tag($0.id) } } }
+                TextField("Or address", text: $m.address, prompt: Text("192.168.1.20"))
+                TextField("Pairing code", text: $m.enteredCode).onSubmit { m.pairWithEntered() }
+                HStack { Spacer(); Button("Pair and Connect") { m.pairWithEntered() }.disabled(m.connecting || m.enteredCode.isEmpty) }
+            }
+            Section("Account (optional)") {
+                switch m.accountState {
+                case .signedOut:
+                    TextField("Server", text: $m.server, prompt: Text(verbatim: "https://remote.example.com"))
+                    HStack {
+                        Spacer()
+                        Button("Sign in with Google") { m.signIn("google") }
+                        Button("Sign in with Microsoft") { m.signIn("microsoft") }
+                    }.disabled(m.server.isEmpty)
+                case .signingIn:
+                    HStack { Text("Finish signing in in your browser."); Spacer(); Button("Cancel") { m.cancelSignIn() } }
+                default:
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(m.server)
+                            Text(m.accountState == .online ? "Connected" : m.accountState == .connecting ? "Connecting…" : "Not connected").font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if m.accountState == .stopped { Button("Reconnect") { m.reconnect() } }
+                        Button("Sign Out") { m.signOut() }
+                    }
+                    Toggle("Always use relay (for testing)", isOn: $m.alwaysRelay)
+                }
+                if !m.accountStatus.isEmpty { Text(m.accountStatus).foregroundStyle(.secondary) }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 430)
-        .onAppear { m.browse() }
+        .frame(width: 520, height: 730)
+        .onAppear { m.open() }
+        .alert("Remove \(m.removing?.name ?? "")?", isPresented: Binding(get: { m.removing != nil }, set: { if !$0 { m.removing = nil } }), presenting: m.removing) { r in
+            Button("Remove", role: .destructive) {
+                switch r {
+                case .viewer(let d): m.remove(viewer: d)
+                case .host(let d): m.remove(host: d)
+                case .fromAccount(let d): m.removeFromAccount(d)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { r in
+            switch r {
+            case .viewer: Text("It can no longer see or control this Mac. To connect again, it has to pair with a new code.")
+            case .host: Text("It disappears from this list. To stop this Mac from controlling it, also remove this Mac there.")
+            case .fromAccount: Text("Your other Macs will stop trusting it and end its sessions. It cannot sign in to this server again with its present key.")
+            }
+        }
     }
 }
 
@@ -184,7 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.title = "Blood Remote"
         w.isReleasedWhenClosed = false
         w.contentView = NSHostingView(rootView: MainView())
-        w.setContentSize(NSSize(width: 480, height: 430))
+        w.setContentSize(NSSize(width: 520, height: 730))
         w.center()
         w.makeKeyAndOrderFront(nil)
         window = w

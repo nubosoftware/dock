@@ -163,3 +163,79 @@ test "the viewer hears about the host's moves but not its own" {
     assert !t.observe(65535, 100, false, now + 464_000)
     assert t.observe(65535, 100, true, now + 480_000)
 }
+
+test "a pairing message needs a port, a whole key and a name" {
+    let b: [u8; 200] = [65u8; 200]
+    let p = Pair { port: 0, name_len: 0 }
+    b[0] = 0x34
+    b[1] = 0x12
+    assert !parse_pair(b[0..80], mut p)
+    b[2] = 4
+    assert parse_pair(b[0..80], mut p)
+    assert p.port == 0x1234 && p.name_len == 13
+    assert parse_pair(b[0..195], mut p)
+    assert !parse_pair(b[0..196], mut p)
+    assert !parse_pair(b[0..67], mut p)
+    assert !parse_pair(b[0..0], mut p)
+}
+
+test "a pairing message has a limited size in both directions" {
+    let b: [u8; 24] = [0u8; 24]
+    let g = blank_header()
+    assert put_header(Header { kind: PAIR, flags: 0, len: 195, id: 0, time_us: 0 }, mut b)
+    assert parse_header(b, true, mut g) && parse_header(b, false, mut g)
+    assert put_header(Header { kind: PAIR, flags: 0, len: 196, id: 0, time_us: 0 }, mut b)
+    assert !parse_header(b, true, mut g) && !parse_header(b, false, mut g)
+    assert put_header(Header { kind: PAIR, flags: 0, len: 67, id: 0, time_us: 0 }, mut b)
+    assert !parse_header(b, true, mut g)
+}
+
+test "a pairing code works once and for ten minutes" {
+    let i = Invite.start(5_000)
+    assert !i.take(4_999)
+    assert i.take(600_004_999)
+    assert !i.take(600_004_999)
+    let late = Invite.start(5_000)
+    assert !late.take(600_005_000)
+}
+
+test "waits before reconnecting stay between 1 and 60 seconds" (seed: u64, mut random: std.Tape) {
+    let r = Retry.start()
+    for _ in 0..40u64 {
+        let ms = r.closed(random.pick(2).to_u32() * 1006, 1_000_000, random.pick(1_000_000_000).to_u32())
+        assert ms >= 1000 && ms <= 60_000
+    }
+}
+
+test "waits grow, and start over only after a stable connection" {
+    let top: u32 = 0xffff_ffff
+    let r = Retry.start()
+    assert r.closed(0, 0, 0) == 1000
+    assert r.failures == 1
+    for _ in 0..10u64 { let _ = r.closed(0, 0, top) }
+    assert r.failures == 6
+    // Accepted, then dropped after a second.
+    r.ready(5_000_000)
+    let _ = r.closed(1006, 6_000_000, top)
+    assert r.failures == 6
+    r.ready(5_000_000)
+    assert r.closed(1006, 35_000_000, 0) == 1000
+    assert r.failures == 1
+}
+
+test "no reconnecting after replaced, unauthorized or revoked" {
+    let r = Retry.start()
+    assert r.closed(4000, 0, 7) == 0
+    assert r.closed(4001, 0, 7) == 0
+    assert r.closed(4003, 0, 7) == 0
+    assert r.closed(4002, 0, 7) != 0
+}
+
+test "joining the relay starts with RDR1 and the ticket's length" {
+    let b: [u8; 6] = [0u8; 6]
+    assert put_join(0x0123, mut b)
+    assert b[0] == 82 && b[1] == 68 && b[2] == 82 && b[3] == 49 && b[4] == 0x23 && b[5] == 1
+    assert put_join(2048, mut b)
+    assert !put_join(2049, mut b)
+    assert !put_join(0, mut b)
+}

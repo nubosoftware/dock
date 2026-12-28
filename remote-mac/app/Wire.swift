@@ -25,7 +25,7 @@ enum PairingCode {
     }
 }
 
-/// TLS 1.2 with a pre-shared key, from Apple's own TLS library. Both sides prove that they know the code.
+/// Only for pairing: TLS 1.2 with a pre-shared key, from Apple's own TLS library. Both sides prove that they know the code.
 func secureParameters(code: String) -> NWParameters {
     let tls = NWProtocolTLS.Options()
     let mac = HMAC<SHA256>.authenticationCode(for: Data("blood-remote v1".utf8), using: SymmetricKey(data: Data(code.utf8)))
@@ -36,6 +36,10 @@ func secureParameters(code: String) -> NWParameters {
     sec_protocol_options_append_tls_ciphersuite(o, tls_ciphersuite_t(rawValue: UInt16(TLS_PSK_WITH_AES_128_GCM_SHA256))!)
     sec_protocol_options_set_min_tls_protocol_version(o, .TLSv12)
     sec_protocol_options_set_max_tls_protocol_version(o, .TLSv12)
+    return parameters(tls)
+}
+
+func parameters(_ tls: NWProtocolTLS.Options) -> NWParameters {
     let tcp = NWProtocolTCP.Options()
     tcp.noDelay = true
     tcp.enableKeepalive = true
@@ -49,15 +53,16 @@ func secureParameters(code: String) -> NWParameters {
 final class Peer {
     let connection: NWConnection
     private let queue: DispatchQueue
-    private let isHost: Bool
+    private let isHost: Bool, refused: String
     private var closed = false, ready = false
     var onReady: () -> Void = {}
     var onMessage: (rd_Header, Data) -> Void = { _, _ in }
     var onClose: (String) -> Void = { _ in }
     private(set) var bytesSent = 0
 
-    init(_ c: NWConnection, isHost: Bool, queue: DispatchQueue) {
-        connection = c; self.isHost = isHost; self.queue = queue
+    /// `refused` is what to say when the TLS check fails.
+    init(_ c: NWConnection, isHost: Bool, queue: DispatchQueue, refused: String) {
+        connection = c; self.isHost = isHost; self.queue = queue; self.refused = refused
     }
 
     func start() {
@@ -65,17 +70,20 @@ final class Peer {
             guard let self else { return }
             switch state {
             case .ready: self.ready = true; self.onReady(); self.readHeader()
-            case .failed(let e): self.close(Self.explain(e))
+            case .failed(let e): self.close(self.explain(e))
             // A wrong code shows up here: the other side ends the handshake and the connection waits to retry.
-            case .waiting(let e): self.close(Self.explain(e))
+            case .waiting(let e): self.close(self.explain(e))
             default: break
             }
         }
         connection.start(queue: queue)
     }
 
-    private static func explain(_ e: NWError) -> String {
-        if case .tls = e { return "The other Mac did not accept the pairing code." }
+    private func explain(_ e: NWError) -> String {
+        if case .tls = e { return refused }
+        if case .posix(let c) = e, [.ECONNREFUSED, .ETIMEDOUT, .EHOSTUNREACH, .EHOSTDOWN, .ENETUNREACH].contains(c) {
+            return "The other Mac did not answer. Check that it is awake, on the same network, and sharing or showing a new code."
+        }
         return "Connection failed: \(e.localizedDescription)"
     }
 

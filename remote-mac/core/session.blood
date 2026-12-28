@@ -154,3 +154,51 @@ pub fn Tracker.observe(mut t: Tracker, x: u32, y: u32, visible: bool, now_us: u6
     t.told = 1
     true
 }
+
+/// A pairing code pairs one device and stops working after ten minutes.
+@repr(C) @derive(Copy)
+pub struct Invite {
+    pub made_us: u64
+    pub used: u32
+    pub pad: u32
+}
+
+priv const INVITE_US: u64 = 600_000_000
+
+pub fn Invite.start(now_us: u64) -> Invite { Invite { made_us: now_us, used: 0, pad: 0 } }
+
+/// True once at most.
+pub fn Invite.take(mut i: Invite, now_us: u64) -> bool {
+    if i.used != 0 || now_us < i.made_us || now_us - i.made_us >= INVITE_US { return false }
+    i.used = 1
+    true
+}
+
+/// When to connect to the control service again. Waits grow from 1 to 60 seconds and are random,
+/// so that all computers do not come back at once after the service restarts.
+@repr(C) @derive(Copy)
+pub struct Retry {
+    pub failures: u32
+    pub pad: u32
+    /// When the service last accepted this device, or 0.
+    pub ready_us: u64
+}
+
+/// The service closed the connection for good: replaced, unauthorized, revoked.
+priv fn final_close(code: u32) -> bool { code == 4000 || code == 4001 || code == 4003 }
+/// Shorter connections count as failures, so that a service that accepts and then fails is not hammered.
+priv const STABLE_US: u64 = 30_000_000
+
+pub fn Retry.start() -> Retry { Retry { failures: 0, pad: 0, ready_us: 0 } }
+
+pub fn Retry.ready(mut r: Retry, now_us: u64) { r.ready_us = now_us }
+
+/// Milliseconds to wait after a connection ended, or 0 to stop trying. `code` is the WebSocket close code, or 0.
+pub fn Retry.closed(mut r: Retry, code: u32, now_us: u64, random: u32) -> u32 {
+    if final_close(code) { return 0 }
+    if r.ready_us != 0 && now_us >= r.ready_us && now_us - r.ready_us >= STABLE_US { r.failures = 0 }
+    r.ready_us = 0
+    r.failures = std.num.min(r.failures + 1, 6)
+    let longest = std.num.min(1000u32 << r.failures, 60_000)
+    1000 + random % (longest - 1000 + 1)
+}
