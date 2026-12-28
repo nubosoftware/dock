@@ -35,7 +35,7 @@ var lastPage = ""
 func browser(_ u: URL) { let s = URLSession(configuration: .ephemeral); s.dataTask(with: u) { d, _, _ in DispatchQueue.main.async { lastPage = d.map { String(decoding: $0, as: UTF8.self) } ?? "" } }.resume() }
 final class Mac { let trust: Trust, account: Account; var signedIn: Bool?, revoked: [String] = [], keys: [Data] = []
   init(_ t: Trust? = nil, _ o: String = origin) { trust = try! t ?? Trust(vault: Mem()); account = Account(origin: o, trust: trust)
-    account.onSignedIn = { [unowned self] in signedIn = $0 }; account.onRevoked = { [unowned self] in revoked += $0; keys += trust.revoke($0) } }
+    account.onSignedIn = { [unowned self] in signedIn = $0 }; account.onRevoked = { [unowned self] ids, _ in revoked += ids; keys += trust.revoke(ids) } }
   func signIn() { account.signIn(provider: "google", open: browser); wait(8) { self.account.state == .online || self.account.state == .signedOut } } }
 
 let a = Mac(), b = Mac()
@@ -56,7 +56,7 @@ let host = Host(o); try host.start(); wait(0.3) { false }
 func view(_ m: Mac) -> (Viewer, () -> Int, () -> String?) { let v = Viewer(); var n = 0, why: String?; v.onPicture = { _, _ in n += 1 }; v.onClosed = { why = $0 }
   v.connect(to: .hostPort(host: "127.0.0.1", port: 47141), identity: m.trust.identity, hostKey: a.trust.identity.publicKey); return (v, { n }, { why }) }
 let s1 = view(b); wait(3) { s1.1() > 20 }; ok(s1.1() > 20, "direct session runs")
-a.account.onRevoked = { ids in a.revoked += ids; a.trust.revoke(ids).forEach { a.keys.append($0); host.dismiss($0) } }
+a.account.onRevoked = { ids, _ in a.revoked += ids; a.trust.revoke(ids).forEach { a.keys.append($0); host.dismiss($0) } }
 var revokeError: String? = "none"; a.account.revoke(b.trust.identity.id) { revokeError = $0 }; wait(4) { s1.2() != nil && b.account.state == .signedOut }
 ok(revokeError == nil && a.trust.viewers.isEmpty && s1.2() != nil, "removing it from the account drops the trust and ends the session")
 ok(b.account.state == .signedOut && b.signedIn == false, "the removed Mac: \(b.account.problem)")

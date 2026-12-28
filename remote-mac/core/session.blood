@@ -245,3 +245,17 @@ pub fn ClipIn.take(mut c: ClipIn, id: u32, flags: u32, len: u32) -> u32 {
     if done { c.open = 0 }
     CLIP_KEEP | (if first { CLIP_FIRST } else { 0 }) | (if done { CLIP_DONE } else { 0 })
 }
+
+/// Whether a trusted viewer's approval of another one may be used now. Seconds since 1970, by this computer's clock.
+/// It lives ten minutes at most, and the other clock may be five minutes ahead.
+pub fn approval_fresh(issued: u64, expires: u64, now: u64) -> bool {
+    expires > now && expires >= issued && expires - issued <= 600 && (issued <= now || issued - now <= 300)
+}
+
+/// The six digits that a person compares, from the start of a hash.
+pub fn approval_code(hash: [u8]) -> u32 {
+    if hash.len() < 8 { return 1_000_000 }
+    let n: u64 = 0
+    for i in 0..8u64 { n = (n * 256 + hash[i].to_u64()) % 1_000_000 }
+    n.to_u32()
+}

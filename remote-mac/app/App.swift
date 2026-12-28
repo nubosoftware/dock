@@ -61,6 +61,15 @@ final class Model: ObservableObject {
     /// For testing the relay on a network where a direct connection works.
     @Published var alwaysRelay = UserDefaults.standard.bool(forKey: "alwaysRelay") { didSet { UserDefaults.standard.set(alwaysRelay, forKey: "alwaysRelay") } }
     private var relayHost: RelayHost?
+    private var relayPairing: RelayPairing?
+    /// Approving a new viewer, in any of the three roles.
+    private var approval: Approval?
+    @Published var asking: Approval.Asking?
+    @Published var askStatus = ""
+    @Published var requests: [Approval.Request] = []
+    @Published var approving: Approval.Approving?
+    @Published var approveStatus = ""
+    @Published var typedCode = ""
     @Published private var connector: Connector?
     /// Copy and paste, both as the viewer and as the host. Fixed while either is in use.
     @Published var shareClipboard = UserDefaults.standard.object(forKey: "clipboard") as? Bool ?? true { didSet { UserDefaults.standard.set(shareClipboard, forKey: "clipboard") } }
@@ -79,12 +88,12 @@ final class Model: ObservableObject {
         do { trust = try Trust(vault: KeychainVault()) } catch { hostStatus = error.localizedDescription; return fail(error.localizedDescription) }
         relayHost = RelayHost(trust: trust!)
         relayHost?.host = { [weak self] in self?.host }
+        relayHost?.pairing = { [weak self] in self?.pairing }
+        makeApproval(trust!)
         refresh()
         browse(serviceType) { [weak self] in self?.sharingNow = $0 }
         browse(pairingType) { [weak self] list in
-            guard let self else { return }
-            self.pairingNow = list
-            if !list.contains(where: { $0.id == self.chosen }) { self.chosen = list.first?.id ?? "" }
+            self?.pairingNow = list
         }
         if UserDefaults.standard.bool(forKey: "signedIn"), let a = makeAccount() { a.connect() }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.account?.refresh() }
@@ -124,13 +133,13 @@ final class Model: ObservableObject {
             self.accountState = a.state; self.accountStatus = a.problem; self.accountDevices = a.devices
         }
         a.onSignedIn = { UserDefaults.standard.set($0, forKey: "signedIn") }
-        a.onRevoked = { [weak self] in self?.revoked($0) }
+        a.onRevoked = { [weak self] in self?.revoked($0, $1) }
         a.onPush = { [weak self, weak a] m in
             guard let self, let a else { return }
             switch m["type"] as? String {
             case "session.offer": self.relayHost?.offer(m, account: a)
-            case "session.rejected": self.connector?.rejected(m)
-            default: break
+            case "session.rejected": self.connector?.rejected(m); self.relayPairing?.rejected(m)
+            default: self.approval?.handle(m)
             }
         }
         account = a
@@ -142,20 +151,21 @@ final class Model: ObservableObject {
     func reconnect() { account?.connect() }
     func signOut() {
         account?.disconnect()
+        approval?.reset()
         UserDefaults.standard.set(false, forKey: "signedIn")
         accountStatus = "Signed out here. This Mac stays listed on the account until it is removed from another Mac."
     }
 
     /// The account took these devices away. Ends their sessions in both directions.
-    private func revoked(_ ids: [String]) {
-        guard let keys = trust?.revoke(ids), !keys.isEmpty else { return }
+    private func revoked(_ ids: [String], _ withApproved: [String]) {
+        guard let keys = trust?.revoke(ids, withApproved: withApproved), !keys.isEmpty else { return }
         keys.forEach { host?.dismiss($0) }
         if let viewing, keys.contains(viewing) { connector?.cancel() }
         refresh()
     }
 
-    func removeFromAccount(_ d: AccountDevice) {
-        account?.revoke(d.id) { [weak self] why in if let why { self?.accountStatus = why } }
+    func removeFromAccount(_ d: AccountDevice, withApproved: Bool) {
+        account?.revoke(d.id, withApproved: withApproved) { [weak self] why in if let why { self?.accountStatus = why } }
     }
 
     // Sharing this Mac
@@ -240,8 +250,15 @@ final class Model: ObservableObject {
 
     func hideCode() { let p = pairing; pairing = nil; code = ""; p?.stop() }
 
-    func remove(viewer d: Device) {
-        do { try trust?.removeViewer(d.key); host?.dismiss(d.key) } catch { pairStatus = error.localizedDescription }
+    func approved(by d: Device) -> [Device] { trust?.approved(by: d.id) ?? [] }
+    /// How a viewer got onto the list, if not with a code.
+    func approver(of d: Device) -> String? {
+        guard let id = d.vouchedBy?.first else { return nil }
+        return viewers.first { $0.id == id }?.name ?? "a Mac that was removed"
+    }
+
+    func remove(viewer d: Device, withApproved: Bool = false) {
+        do { try trust?.removeViewer(d.key, withApproved: withApproved).forEach { host?.dismiss($0) } } catch { pairStatus = error.localizedDescription }
         refresh()
     }
 
@@ -261,26 +278,68 @@ final class Model: ObservableObject {
     /// Computers of the account that this Mac has not paired with. The account alone gives no access.
     var unpaired: [AccountDevice] { accountDevices.filter { d in d.canHost && !hosts.contains { $0.key == d.key } } }
 
+    // Approving a new viewer
+
+    private func makeApproval(_ trust: Trust) {
+        let a = Approval(trust: trust) { [weak self] type, fields, done in
+            guard let account = self?.account else { return done(.failure(Refusal(code: "no_server"))) }
+            account.call(type, fields, done: done)
+        }
+        a.onChange = { [weak self, weak a] in
+            guard let self, let a else { return }
+            if a.requests.count > self.requests.count { NSApp.requestUserAttention(.informationalRequest) }
+            self.asking = a.asking; self.askStatus = a.askStatus
+            self.requests = a.requests; self.approving = a.approving; self.approveStatus = a.approveStatus
+            if case .typing = a.approving {} else { self.typedCode = "" }
+        }
+        a.onHost = { [weak self] d in self?.refresh(); self?.connect(d) }
+        a.onViewer = { [weak self] d, by in self?.refresh(); self?.pairStatus = "\(d.name) was approved by \(by)." }
+        approval = a
+    }
+    func ask(_ d: AccountDevice) { approval?.ask(Device(key: d.key, name: d.name)) }
+    func cancelAsking() { approval?.cancelAsking() }
+    func confirmAsked(_ yes: Bool) { approval?.confirm(yes) }
+    func accept(_ r: Approval.Request) { approval?.accept(r) }
+    func ignore(_ r: Approval.Request) { approval?.ignore(r) }
+    func cancelApproving() { approval?.cancelApproving() }
+    func dismissApproval() { approval?.dismiss() }
+    func enterTyped() { approval?.enter(typedCode) }
+
+    /// Macs to pair with by code: those that show one on this network, and those of the account through the relay.
+    var pairChoices: [(id: String, name: String)] {
+        pairingNow.map { ($0.id, $0.name) } + unpaired.filter { $0.online && $0.own }.map { ("account:" + $0.id, "\($0.name) (through the server)") }
+    }
+    var pairChoice: String { pairChoices.contains { $0.id == chosen } ? chosen : pairChoices.first?.id ?? "" }
+
+    private func paired(_ result: Result<Device, Error>) {
+        connecting = false
+        refresh()
+        switch result {
+        case .success(let d): enteredCode = ""; address = ""; connect(d)
+        case .failure(let e): fail(e.localizedDescription)
+        }
+    }
+
     func pairWithEntered() {
         guard let trust, let c = PairingCode.normalize(enteredCode) else { return fail("Enter the 20 characters shown on the other Mac.") }
-        var target = pairingNow.first { $0.id == chosen }?.endpoint
+        let choice = pairChoice
+        var target = pairingNow.first { $0.id == choice }?.endpoint
         if !address.trimmingCharacters(in: .whitespaces).isEmpty {
             guard let a = parseAddress(address, defaultPort: pairingPort) else { return fail("Write the address as 192.168.1.20, or clear it and choose a Mac.") }
             target = a
+        }
+        if target == nil, let account, let d = accountDevices.first(where: { "account:" + $0.id == choice }) {
+            connecting = true
+            viewStatus = "Pairing through the relay…"; viewFailed = false
+            let p = RelayPairing(with: d, code: c, trust: trust, account: account) { [weak self] r in self?.relayPairing = nil; self?.paired(r) }
+            relayPairing = p
+            return p.start()
         }
         guard let target else { return fail("No Mac is showing a code. Turn on sharing there, or enter its address.") }
         connecting = true
         viewStatus = "Pairing…"; viewFailed = false
         pair(with: target, code: c, trust: trust) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.connecting = false
-                self.refresh()
-                switch result {
-                case .success(let d): self.enteredCode = ""; self.address = ""; self.connect(d)
-                case .failure(let e): self.fail(e.localizedDescription)
-                }
-            }
+            DispatchQueue.main.async { self?.paired(result) }
         }
     }
 
@@ -368,6 +427,7 @@ struct MainView: View {
 
     var body: some View {
         Form {
+            approvals
             Section("Share this Mac") {
                 Toggle("Let paired Macs see this screen", isOn: Binding(get: { m.sharing }, set: { $0 ? m.startSharing() : m.stopSharing() }))
                 Toggle("Also allow mouse and keyboard control", isOn: $m.allowControl).disabled(m.sharing)
@@ -379,7 +439,10 @@ struct MainView: View {
                 if !m.hostStatus.isEmpty { Text(m.hostStatus).foregroundStyle(.secondary) }
                 ForEach(m.viewers) { d in
                     HStack {
-                        Label(d.name, systemImage: "laptopcomputer")
+                        Label {
+                            Text(d.name)
+                            if let by = m.approver(of: d) { Text("Approved by \(by)").font(.callout).foregroundStyle(.secondary) }
+                        } icon: { Image(systemName: "laptopcomputer") }
                         Spacer()
                         Button("Remove") { m.removing = .viewer(d) }
                     }
@@ -425,14 +488,20 @@ struct MainView: View {
                             Text("\(d.online ? "Online" : "Offline") · Pair first to connect").font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if d.own { Button("Remove from Account") { m.removing = .fromAccount(d) } }
+                        if d.own {
+                            Button("Remove…") { m.removing = .fromAccount(d) }
+                            Menu("Pair") {
+                                Button("Enter Its Pairing Code") { m.chosen = "account:" + d.id; m.viewStatus = "Enter the code shown on \(d.name) below."; m.viewFailed = false }
+                                Button("Ask a Mac That Can Already Control It") { m.ask(d) }
+                            }.fixedSize().disabled(!d.online || m.connecting || m.asking != nil)
+                        }
                     }
                 }
                 if !m.viewStatus.isEmpty { Text(m.viewStatus).foregroundStyle(m.viewFailed ? Color.red : Color.secondary) }
             }
             Section("Add a Mac") {
-                if m.pairingNow.isEmpty { Text("Looking for Macs that show a pairing code…").foregroundStyle(.secondary) }
-                else { Picker("Mac", selection: $m.chosen) { ForEach(m.pairingNow) { Text($0.name).tag($0.id) } } }
+                if m.pairChoices.isEmpty { Text("Looking for Macs that show a pairing code…").foregroundStyle(.secondary) }
+                else { Picker("Mac", selection: Binding(get: { m.pairChoice }, set: { m.chosen = $0 })) { ForEach(m.pairChoices, id: \.id) { Text($0.name).tag($0.id) } } }
                 TextField("Or address", text: $m.address, prompt: Text("192.168.1.20"))
                 TextField("Pairing code", text: $m.enteredCode).onSubmit { m.pairWithEntered() }
                 HStack { Spacer(); Button("Pair and Connect") { m.pairWithEntered() }.disabled(m.connecting || m.enteredCode.isEmpty) }
@@ -464,23 +533,82 @@ struct MainView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 730)
+        .frame(width: 520, height: 780)
         .alert("Remove \(m.removing?.name ?? "")?", isPresented: Binding(get: { m.removing != nil }, set: { if !$0 { m.removing = nil } }), presenting: m.removing) { r in
-            Button("Remove", role: .destructive) {
-                switch r {
-                case .viewer(let d): m.remove(viewer: d)
-                case .host(let d): m.remove(host: d)
-                case .fromAccount(let d): m.removeFromAccount(d)
-                }
-            }
+            Button("Remove", role: .destructive) { remove(r, false) }
+            if asksAboutApproved(r) { Button("Remove, with All It Approved", role: .destructive) { remove(r, true) } }
             Button("Cancel", role: .cancel) {}
         } message: { r in
             switch r {
-            case .viewer: Text("It can no longer see or control this Mac. To connect again, it has to pair with a new code.")
+            case .viewer(let d):
+                let others = m.approved(by: d).map(\.name).joined(separator: ", ")
+                Text("It can no longer see or control this Mac. To connect again, it has to pair with a new code or be approved." + (others.isEmpty ? "" : " It approved these Macs, which stay unless you remove them too: \(others)."))
             case .host: Text("It disappears from this list. To stop this Mac from controlling it, also remove this Mac there.")
-            case .fromAccount: Text("Your other Macs will stop trusting it and end its sessions. It cannot sign in to this server again with its present key.")
+            case .fromAccount: Text("Your other Macs will stop trusting it and end its sessions. It cannot sign in to this server again with its present key. If it was stolen, also remove the Macs it approved: they may belong to the thief.")
             }
         }
+    }
+}
+
+extension MainView {
+    func remove(_ r: Removal, _ withApproved: Bool) {
+        switch r {
+        case .viewer(let d): m.remove(viewer: d, withApproved: withApproved)
+        case .host(let d): m.remove(host: d)
+        case .fromAccount(let d): m.removeFromAccount(d, withApproved: withApproved)
+        }
+    }
+    func asksAboutApproved(_ r: Removal) -> Bool {
+        switch r { case .viewer(let d): return !m.approved(by: d).isEmpty; case .host: return false; case .fromAccount: return true }
+    }
+
+    /// Shown only while something is going on.
+    @ViewBuilder var approvals: some View {
+        if m.asking != nil || !m.askStatus.isEmpty {
+            Section("Ask for access") {
+                switch m.asking {
+                case .waiting(let host):
+                    Text("Open Blood Remote on a Mac that can already control \(host), and approve this one there.")
+                    HStack { Text("Waiting…").foregroundStyle(.secondary); Spacer(); Button("Cancel") { m.cancelAsking() } }
+                case .code(let code, let approver, let host):
+                    digits(code)
+                    Text("Type this code on \(approver), to let this Mac control \(host).")
+                    HStack { Spacer(); Button("Cancel") { m.cancelAsking() } }
+                case .confirm(let code, let approver, let host):
+                    digits(code)
+                    Text("Does \(approver) itself show that the code was accepted? Look there before you answer. After that, this Mac connects to \(host).")
+                    HStack { Spacer(); Button("No") { m.confirmAsked(false) }; Button("Yes, Connect") { m.confirmAsked(true) } }
+                case nil: EmptyView()
+                }
+                if !m.askStatus.isEmpty { HStack { Text(m.askStatus).foregroundStyle(.red); Spacer(); Button("OK") { m.dismissApproval() } } }
+            }
+        }
+        if !m.requests.isEmpty || m.approving != nil || !m.approveStatus.isEmpty {
+            Section("Approve another Mac") {
+                switch m.approving {
+                case .waiting(let r):
+                    HStack { Text("Waiting for \(r.name)…").foregroundStyle(.secondary); Spacer(); Button("Cancel") { m.cancelApproving() } }
+                case .typing(let r):
+                    TextField("Code shown on \(r.name)", text: $m.typedCode, prompt: Text(verbatim: "123456")).onSubmit { m.enterTyped() }
+                    Text("This lets \(r.name) control \(r.host.name) at any time. One wrong code ends the request.").font(.callout).foregroundStyle(.secondary)
+                    HStack { Spacer(); Button("Cancel") { m.cancelApproving() }; Button("Approve") { m.enterTyped() }.disabled(m.typedCode.filter(\.isNumber).count != 6) }
+                case .sent(let r): Text("Code accepted. Telling \(r.host.name)…")
+                case nil: EmptyView()
+                }
+                ForEach(m.requests) { r in
+                    HStack {
+                        Text("\(r.name) asks to control \(r.host.name)")
+                        Spacer()
+                        Button("Ignore") { m.ignore(r) }
+                        Button("Approve…") { m.accept(r) }.disabled(m.approving != nil)
+                    }
+                }
+                if !m.approveStatus.isEmpty { HStack { Text(m.approveStatus); Spacer(); Button("OK") { m.dismissApproval() } } }
+            }
+        }
+    }
+    private func digits(_ code: String) -> some View {
+        Text("\(String(code.prefix(3))) \(String(code.suffix(3)))").font(.system(.largeTitle, design: .monospaced)).frame(maxWidth: .infinity)
     }
 }
 

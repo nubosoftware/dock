@@ -121,8 +121,8 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     private(set) var problem = ""
     private(set) var devices: [AccountDevice] = []
     var onChange: () -> Void = {}
-    /// Devices that the account removed. Drop them from the trusted lists.
-    var onRevoked: ([String]) -> Void = { _ in }
+    /// Devices that the account removed. Drop them from the trusted lists, and for the second ones also what they approved.
+    var onRevoked: (_ devices: [String], _ withApproved: [String]) -> Void = { _, _ in }
     /// Whether this Mac is registered. Kept between launches.
     var onSignedIn: (Bool) -> Void = { _ in }
     /// Session offers and refusals.
@@ -319,7 +319,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
             }
             guard type == "ready", m["device"] as? String == trust.identity.id else { return ended(t, 0) }
             rd_retry_ready(&retry, nowUs())
-            onRevoked(m["revoked"] as? [String] ?? [])
+            onRevoked(m["revoked"] as? [String] ?? [], m["revoked_with_vouched"] as? [String] ?? [])
             set(.online)
             keepAlive(t)
             return list()
@@ -329,7 +329,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
             guard let id = m["id"] as? Int, let f = calls.removeValue(forKey: id) else { return }
             f(type == "ok" ? .success(m) : .failure(Refusal(code: m["error"] as? String ?? "internal")))
         case "devices.changed": list()
-        case "device.revoked": if let d = m["device"] as? String { onRevoked([d]) }
+        case "device.revoked": if let d = m["device"] as? String { onRevoked([d], m["with_vouched"] as? Bool == true ? [d] : []) }
         default: onPush(m)
         }
     }
@@ -375,7 +375,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    func revoke(_ device: String, done: @escaping (String?) -> Void) {
-        request("device.revoke", ["device": device]) { r in if case .failure(let e) = r { done(e.localizedDescription) } else { done(nil) } }
+    func revoke(_ device: String, withApproved: Bool = false, done: @escaping (String?) -> Void) {
+        request("device.revoke", ["device": device, "with_vouched": withApproved]) { r in if case .failure(let e) = r { done(e.localizedDescription) } else { done(nil) } }
     }
 }

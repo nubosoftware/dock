@@ -72,7 +72,11 @@ struct Device: Codable, Identifiable, Hashable {
     /// Where a Mac that this one controls was last reached.
     var address: String?
     var port: UInt16?
+    /// For a viewer that another one approved: the device ID of that one, then of the one that approved it, and so on.
+    /// The whole row is kept, so that it is still known after one in the middle is removed. Nil when paired with a code.
+    var vouchedBy: [String]?
     var id: String { deviceID(key) }
+    var spki: Data { spkiPrefix + key }
 }
 
 struct Saved: Codable {
@@ -83,6 +87,8 @@ struct Saved: Codable {
     var viewers: [Device] = []
     /// Macs that this one may control.
     var hosts: [Device] = []
+    /// Approvals that were used, until they run out, so that none works twice.
+    var usedApprovals: [String: UInt64]?
 }
 
 protocol Vault { func load() throws -> Data?; func save(_ d: Data) throws }
@@ -158,10 +164,10 @@ final class Trust {
 
     private func read<T>(_ f: (Saved) -> T) -> T { lock.lock(); defer { lock.unlock() }; return f(saved) }
     /// Nothing changes unless it was saved.
-    private func change(_ f: (inout Saved) -> Void) throws {
+    private func change(_ f: (inout Saved) throws -> Void) throws {
         lock.lock(); defer { lock.unlock() }
         var s = saved
-        f(&s)
+        try f(&s)
         try vault.save(JSONEncoder().encode(s))
         saved = s
     }
@@ -172,14 +178,51 @@ final class Trust {
     func viewer(_ key: Data) -> Device? { read { $0.viewers.first { $0.key == key } } }
     func add(viewer d: Device) throws { try change { $0.viewers.removeAll { $0.key == d.key }; $0.viewers.append(d) } }
     func add(host d: Device) throws { try change { $0.hosts.removeAll { $0.key == d.key }; $0.hosts.append(d) } }
-    func removeViewer(_ key: Data) throws { try change { $0.viewers.removeAll { $0.key == key } } }
+    /// Whether this viewer approved others that are still here, directly or indirectly.
+    func approved(by id: String) -> [Device] { viewers.filter { $0.vouchedBy?.contains(id) == true } }
+    /// Returns the keys that were removed.
+    @discardableResult func removeViewer(_ key: Data, withApproved: Bool = false) throws -> [Data] {
+        let id = deviceID(key)
+        var gone: [Data] = []
+        try change { s in
+            let out = { (d: Device) in d.key == key || (withApproved && d.vouchedBy?.contains(id) == true) }
+            gone = s.viewers.filter(out).map(\.key)
+            s.viewers.removeAll(where: out)
+        }
+        return gone
+    }
+    /// Adds the viewer that a signed statement names, if a viewer in this list signed it. Throws a `Refusal` with the reason.
+    func approve(_ jws: String, now: UInt64) throws -> (new: Device, approver: String) {
+        var out: (Device, String)?
+        try change { s in
+            guard let (v, key) = Statement.read(jws, host: identity.id, now: now, approver: { id in s.viewers.first { $0.id == id }?.key }) else { throw Refusal(code: "bad_statement") }
+            var used = (s.usedApprovals ?? [:]).filter { $0.value > now }
+            guard used[v.jti] == nil else { throw Refusal(code: "bad_statement") }
+            used[v.jti] = v.exp
+            s.usedApprovals = used
+            let by = s.viewers.first { $0.id == v.iss }!
+            if let old = s.viewers.first(where: { $0.key == key }) {
+                // Already trusted, perhaps with a code. That must not start to depend on the approver.
+                out = (old, by.name)
+            } else {
+                let d = Device(key: key, name: cleanName(v.name), vouchedBy: [by.id] + (by.vouchedBy ?? []))
+                s.viewers.append(d)
+                out = (d, by.name)
+            }
+        }
+        return (out!.0, out!.1)
+    }
     /// Takes effect even if it cannot be saved. The service repeats the list at each connection. Returns the keys that were removed.
-    func revoke(_ ids: [String]) -> [Data] {
+    /// For those also in `withApproved`, everything they approved goes too.
+    func revoke(_ ids: [String], withApproved: [String] = []) -> [Data] {
         lock.lock(); defer { lock.unlock() }
-        let gone = Set(ids), old = saved
-        saved.viewers.removeAll { gone.contains($0.id) }
+        let gone = Set(ids), roots = Set(withApproved).intersection(gone), old = saved
+        saved.viewers.removeAll { gone.contains($0.id) || !roots.isDisjoint(with: $0.vouchedBy ?? []) }
         saved.hosts.removeAll { gone.contains($0.id) }
-        let keys = (old.viewers + old.hosts).filter { gone.contains($0.id) }.map(\.key)
+        let left = Set((saved.viewers + saved.hosts).map(\.key))
+        var keys = (old.viewers + old.hosts).map(\.key).filter { !left.contains($0) }
+        // One that stays in the other list still loses its session.
+        keys += old.viewers.map(\.key).filter { k in left.contains(k) && !saved.viewers.contains { $0.key == k } }
         if !keys.isEmpty, let d = try? JSONEncoder().encode(saved) { try? vault.save(d) }
         return keys
     }

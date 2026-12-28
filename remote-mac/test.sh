@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run build.sh first. `./test.sh trust` checks pairing and trust, `./test.sh session` lost connections and goodbyes,
 # `./test.sh clipboard` copy and paste. `./test.sh account` checks sign-in and the control
-# channel, and `./test.sh relay` connecting through the relay. Those two start the backend's dev server themselves, on
+# channel, and `./test.sh relay` connecting through the relay, and `./test.sh away` pairing through it and approval. Those three start the backend's dev server themselves, on
 # ports of their own. Without a name all run.
 set -eu
 cd "$(dirname "$0")"
@@ -20,10 +20,10 @@ run() {
     "$T/MacOS/BloodRemote" > "$OUT/$1.txt" 2>&1 && echo "$1: passed" || { cat "$OUT/$1.txt"; echo "$1: FAILED"; return 1; }
     [ -z "${VERBOSE:-}" ] || cat "$OUT/$1.txt"
 }
-[ $# -gt 0 ] || set -- trust session clipboard account relay
+[ $# -gt 0 ] || set -- trust session clipboard account relay away
 PIDS=
 for t; do
-    if { [ "$t" = account ] || [ "$t" = relay ]; } && [ ! -d "$BACKEND/node_modules" ]; then echo "$t: skipped, no backend at BACKEND"; continue; fi
+    if { [ "$t" = account ] || [ "$t" = relay ] || [ "$t" = away ]; } && [ ! -d "$BACKEND/node_modules" ]; then echo "$t: skipped, no backend at BACKEND"; continue; fi
     run "$t" & PIDS="$PIDS $!"
 done
 R=0

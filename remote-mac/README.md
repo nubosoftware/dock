@@ -38,6 +38,7 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Unattended access opens the app at login (`SMAppService`), holds a power assertion while sharing on power, and keeps running from the menu bar when the window is closed. The display is woken and kept on during a session.
 - Both sides ping every 2 seconds and give up after 10 seconds of silence. The viewer then connects again by itself, first directly and then through the relay, until its window is closed. A host that ends a session on purpose says why, and the viewer does not come back.
 - Copy and paste goes both ways as text, RTF, HTML and PNG, only in a session with control. The viewer sends only while its remote window has the focus. The host never sends what was copied before the session, and marks from password managers (nspasteboard.org) are respected. What arrives is kept from Universal Clipboard.
+- Pairing while away, for Macs of the same account (`Approval.swift`, `Relay.swift`): with the usual code through the relay, or approved by a Mac that the host already trusts, by typing a six-digit code. The checks that make this safe against a hacked server are numbered in the backend's `PROTOCOL.md` and in the code. The host stores who approved a viewer, so that removing one can also remove all it approved.
 - One viewer at a time. A new viewer with the code takes over.
 
 ## Limits

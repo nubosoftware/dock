@@ -22,7 +22,7 @@ if !log.contains("relay 127.0.0.1") { print("FAIL the dev server did not start")
 
 final class Mac { let trust = try! Trust(vault: Mem()), account: Account; var door: RelayHost, host: Host?, status = "", ends: ((String) -> Void)?; var connector: Connector?, pushes: [[String: Any]] = []
   init() { account = Account(origin: origin, trust: trust); door = RelayHost(trust: trust); door.host = { [unowned self] in host }
-    account.onRevoked = { [unowned self] ids in trust.revoke(ids).forEach { host?.dismiss($0) } }
+    account.onRevoked = { [unowned self] ids, w in trust.revoke(ids, withApproved: w).forEach { host?.dismiss($0) } }
     account.onPush = { [unowned self] m in pushes.append(m); if m["type"] as? String == "session.offer" { door.offer(m, account: account) } else if m["type"] as? String == "session.rejected" { connector?.rejected(m) } }
     account.signIn(provider: "google") { u in URLSession(configuration: .ephemeral).dataTask(with: u).resume() }; wait(8) { self.account.state == .online || self.account.state == .signedOut } }
   func share(_ p: UInt16) { var o = Host.Options(identity: trust.identity, trusted: { [trust] in trust.viewer($0)?.name }, port: p, loopbackOnly: true, advertise: false, dryRunInput: true)

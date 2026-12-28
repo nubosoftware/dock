@@ -86,6 +86,7 @@ private func readPair(_ b: Data) -> (key: Data, name: String, port: UInt16)? {
 final class PairingHost {
     let code = PairingCode.make()
     private let queue = DispatchQueue(label: "blood.remote.pairing"), trust: Trust, sharingPort: UInt16
+    private var openPort: UInt16 = 0
     private var door: Door?, invite = rd_Invite(), peers: [Peer] = []
     var onOpen: (UInt16) -> Void = { _ in }
     /// The new device, or nil when the code ended without one. Called once.
@@ -98,7 +99,7 @@ final class PairingHost {
         rd_invite_start(&invite, nowUs())
         let normal = PairingCode.normalize(code)!
         let d = Door(queue: queue, port: port, loopbackOnly: loopbackOnly, service: loopbackOnly ? nil : .init(type: pairingType), refused: "") { secureParameters(code: normal) }
-        d.onOpen = { [weak self] in self?.onOpen($0) }
+        d.onOpen = { [weak self] in self?.openPort = $0; self?.onOpen($0) }
         d.onFail = { [weak self] in self?.end(.failure(Failure("Cannot pair: \($0)"))) }
         d.onPeer = { [weak self] p in self?.talk(p) }
         door = d
@@ -107,6 +108,8 @@ final class PairingHost {
     }
 
     func stop() { queue.async { self.end(nil) } }
+    /// Zero when no code is valid. For the relay.
+    var listeningPort: UInt16 { queue.sync { door == nil ? 0 : openPort } }
 
     private func end(_ r: Result<Device, Error>?) {
         door?.close(); door = nil
@@ -132,8 +135,9 @@ final class PairingHost {
     }
 }
 
-/// Pairs with the Mac that shows the code. `done` gets the Mac that this one may now control. Called once.
-func pair(with endpoint: NWEndpoint, code: String, trust: Trust, done: @escaping (Result<Device, Error>) -> Void) {
+/// Pairs with the Mac that shows the code. `expected` is the device ID it must have, if known. It is then reached through
+/// the relay, so its address is not kept. `done` gets the Mac that this one may now control. Called once.
+func pair(with endpoint: NWEndpoint, code: String, trust: Trust, expected: String? = nil, done: @escaping (Result<Device, Error>) -> Void) {
     let queue = DispatchQueue(label: "blood.remote.pair")
     let p = Peer(NWConnection(to: endpoint, using: secureParameters(code: code)), isHost: false, queue: queue, refused: "The other Mac did not accept the pairing code.")
     // Kept alive by these handlers until the end.
@@ -143,7 +147,9 @@ func pair(with endpoint: NWEndpoint, code: String, trust: Trust, done: @escaping
     p.onMessage = { h, body in
         guard Int(h.kind) == Int(MSG_PAIR), let other = readPair(body) else { return end(.failure(Failure("The other Mac sent something invalid."))) }
         var d = Device(key: other.key, name: other.name, port: other.port)
-        if case .hostPort(let host, _)? = p.connection.currentPath?.remoteEndpoint { d.address = "\(host)" }
+        if let expected {
+            guard d.id == expected else { return end(.failure(Failure("The code belongs to another Mac than the one you chose. Nothing was saved here."))) }
+        } else if case .hostPort(let host, _)? = p.connection.currentPath?.remoteEndpoint { d.address = "\(host)" }
         do { try trust.add(host: d); end(.success(d)) } catch { end(.failure(error)) }
     }
     p.onClose = { why in queue.async { end(.failure(Failure(why == "The other Mac disconnected." ? "The code has already been used or has run out. Make a new one on the other Mac." : why))) } }

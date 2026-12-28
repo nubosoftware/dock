@@ -68,7 +68,8 @@ final class StatusItem: NSObject, NSMenuDelegate {
             item?.menu?.delegate = self
         }
         let who = model.connectedViewer, text = who.map { "\($0) is connected" } ?? "Sharing, nobody is connected"
-        item?.button?.image = NSImage(systemSymbolName: who == nil ? "rectangle.on.rectangle" : "rectangle.inset.filled.on.rectangle", accessibilityDescription: text)
+        let asks = !model.requests.isEmpty
+        item?.button?.image = NSImage(systemSymbolName: asks ? "questionmark.square" : who == nil ? "rectangle.on.rectangle" : "rectangle.inset.filled.on.rectangle", accessibilityDescription: text)
         item?.button?.toolTip = "Blood Remote: \(text)"
     }
 
@@ -76,6 +77,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         func add(_ title: String, _ action: Selector?) { let i = menu.addItem(withTitle: title, action: action, keyEquivalent: ""); i.target = self }
         add(model.hostStatus, nil)
+        for r in model.requests { add("\(r.name) asks for access to \(r.host.name)…", #selector(open)) }
         if model.connectedViewer != nil { add("Disconnect", #selector(disconnect)) }
         menu.addItem(.separator())
         add("Open Blood Remote", #selector(open))

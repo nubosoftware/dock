@@ -181,6 +181,8 @@ final class RelayHost {
     private let trust: Trust
     /// The running host, or nil when this Mac is not sharing.
     var host: () -> Host? = { nil }
+    /// The pairing code on screen, or nil.
+    var pairing: () -> PairingHost? = { nil }
     private var bridges: [ObjectIdentifier: RelayBridge] = [:]
     /// Only for tests: skips the early answer, so that the key check alone has to refuse.
     var answersEarly = true
@@ -190,11 +192,21 @@ final class RelayHost {
     func offer(_ m: [String: Any], account: Account) {
         guard let seat = RelaySeat(m, role: "host") else { return }
         func reject(_ why: String) { account.request("session.reject", ["session": seat.session, "error": why]) { _ in } }
-        // A pairing session must never reach screen sharing.
-        guard seat.purpose == "control" else { return reject("not_pairing") }
+        // A pairing session must never reach screen sharing. It only ever gets the port of the pairing code.
+        if seat.purpose == "pair" {
+            guard let p = pairing() else { return reject("not_pairing") }
+            let port = p.listeningPort
+            guard port != 0 else { return reject("not_pairing") }
+            return open(seat, port, reject, opens: { _ in }, ended: { _ in })
+        }
+        guard seat.purpose == "control" else { return reject("bad_request") }
         guard let host = host(), host.listeningPort != 0 else { return reject("not_sharing") }
         // Only to tell the viewer why. What the service says about the viewer proves nothing: the TLS key check decides.
         if answersEarly && !trust.viewers.contains(where: { $0.id == seat.peer }) { return reject("not_trusted") }
+        open(seat, host.listeningPort, reject, opens: { host.relayOpens($0) }, ended: { host.relayEnded($0) })
+    }
+
+    private func open(_ seat: RelaySeat, _ port: UInt16, _ reject: @escaping (String) -> Void, opens: @escaping (UInt16) -> Void, ended: @escaping (UInt16) -> Void) {
         guard let relay = seat.relay else { return reject("no_relay") }
         guard bridges.count < 8 else { return reject("busy") }
         let b = RelayBridge(relay), id = ObjectIdentifier(b)
@@ -203,12 +215,12 @@ final class RelayHost {
         b.onEnd = { [weak self] why in
             DispatchQueue.main.async {
                 self?.bridges[id] = nil
-                if from != 0 { host.relayEnded(from) }
+                if from != 0 { ended(from) }
                 // The viewer would otherwise wait for nothing.
                 if let why, why != "peer_timeout" { reject(why) }
             }
         }
-        b.join(listenerPort: host.listeningPort) { port in from = port; host.relayOpens(port) }
+        b.join(listenerPort: port) { p in from = p; opens(p) }
     }
 
     func stop() { bridges.values.forEach { $0.cancel() } }
@@ -337,5 +349,54 @@ final class Connector {
                 b.join { [weak self] local in DispatchQueue.main.async { if let self, !self.over, self.bridge === b { self.view(local, .relay) } } }
             }
         }
+    }
+}
+
+/// Pairs through the relay with a Mac of the same account that shows a code. The code protects this, as it does without the
+/// relay: the relay and the service never see it. On the main thread.
+final class RelayPairing {
+    private let host: AccountDevice, code: String, trust: Trust, account: Account
+    private var bridge: RelayBridge?, session: String?
+    private var done: ((Result<Device, Error>) -> Void)?
+
+    /// `done` is called once.
+    init(with host: AccountDevice, code: String, trust: Trust, account: Account, done: @escaping (Result<Device, Error>) -> Void) {
+        self.host = host; self.code = code; self.trust = trust; self.account = account; self.done = done
+    }
+
+    func start() {
+        account.call("connect", ["host": host.id, "purpose": "pair"]) { [weak self] r in
+            guard let self, self.done != nil else { return }
+            switch r {
+            case .failure(let e): self.end(.failure(Failure(relayReason(e.code))))
+            case .success(let m):
+                guard let seat = RelaySeat(m, role: "viewer"), seat.peer == self.host.id, seat.purpose == "pair" else { return self.fail("bad_reply") }
+                guard let relay = seat.relay else { return self.fail("no_relay") }
+                self.session = seat.session
+                let b = RelayBridge(relay)
+                self.bridge = b
+                b.onEnd = { [weak self] why in DispatchQueue.main.async { if let why { self?.fail(why) } } }
+                b.join { [weak self] local in DispatchQueue.main.async { self?.talk(local) } }
+            }
+        }
+    }
+
+    private func talk(_ local: NWEndpoint) {
+        guard done != nil else { return }
+        pair(with: local, code: code, trust: trust, expected: host.id) { r in DispatchQueue.main.async { self.end(r) } }
+    }
+
+    /// `session.rejected` from the service.
+    func rejected(_ m: [String: Any]) {
+        guard let s = session, m["session"] as? String == s else { return }
+        fail(m["error"] as? String ?? "rejected")
+    }
+
+    private func fail(_ code: String) { end(.failure(Failure(relayReason(code)))) }
+    private func end(_ r: Result<Device, Error>) {
+        let f = done
+        done = nil
+        bridge?.cancel(); bridge = nil
+        f?(r)
     }
 }

@@ -95,3 +95,9 @@ pub fn clip_start(mut c: rd.ClipIn) { c = rd.ClipIn.start() }
 
 @export("rd_clip_take")
 pub fn clip_take(mut c: rd.ClipIn, id: u32, flags: u32, len: u32) -> u32 { c.take(id, flags, len) }
+
+@export("rd_approval_fresh")
+pub fn approval_fresh(issued: u64, expires: u64, now: u64) -> u32 { flag(rd.approval_fresh(issued, expires, now)) }
+
+@export("rd_approval_code")
+pub fn approval_code(hash: [u8]) -> u32 { rd.approval_code(hash) }
