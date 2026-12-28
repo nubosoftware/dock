@@ -20,6 +20,8 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>CFBundleShortVersionString</key><string>0.1</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<!-- Plain HTTP only for a development server on this Mac. The app itself refuses it elsewhere. -->
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSLocalNetworkUsageDescription</key><string>Blood Remote finds and connects to your other Macs on this network.</string>
 <key>NSBonjourServices</key><array><string>_bloodremote._tcp</string><string>_bloodpair._tcp</string></array>
 </dict></plist>

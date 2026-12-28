@@ -62,3 +62,12 @@ pub fn invite_start(mut i: rd.Invite, now_us: u64) { i = rd.Invite.start(now_us)
 
 @export("rd_invite_take")
 pub fn invite_take(mut i: rd.Invite, now_us: u64) -> u32 { flag(i.take(now_us)) }
+
+@export("rd_retry_start")
+pub fn retry_start(mut r: rd.Retry) { r = rd.Retry.start() }
+
+@export("rd_retry_ready")
+pub fn retry_ready(mut r: rd.Retry, now_us: u64) { r.ready(now_us) }
+
+@export("rd_retry_closed")
+pub fn retry_closed(mut r: rd.Retry, code: u32, now_us: u64, random: u32) -> u32 { r.closed(code, now_us, random) }

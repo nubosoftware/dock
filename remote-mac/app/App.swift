@@ -25,6 +25,10 @@ func parseAddress(_ text: String, defaultPort: UInt16) -> NWEndpoint? {
     return host(t).map { .hostPort(host: $0, port: NWEndpoint.Port(rawValue: defaultPort)!) }
 }
 
+enum Removal { case viewer(Device), host(Device), fromAccount(AccountDevice)
+    var name: String { switch self { case .viewer(let d), .host(let d): return d.name; case .fromAccount(let d): return d.name } }
+}
+
 final class Model: ObservableObject {
     @Published var sharing = false
     @Published var allowControl = UserDefaults.standard.object(forKey: "allowControl") as? Bool ?? true
@@ -43,7 +47,14 @@ final class Model: ObservableObject {
     @Published var viewFailed = false
     @Published var connecting = false
     /// Waiting for the user to confirm.
-    @Published var removing: (device: Device, isViewer: Bool)?
+    @Published var removing: Removal?
+    @Published var server = UserDefaults.standard.string(forKey: "server") ?? ""
+    @Published var accountState = Account.State.signedOut
+    @Published var accountStatus = ""
+    @Published var accountDevices: [AccountDevice] = []
+    private var account: Account?
+    /// The Mac on screen.
+    private var viewing: Data?
     private(set) var trust: Trust?
     private var host: Host?, pairing: PairingHost?
     private var browsers: [NWBrowser] = []
@@ -61,6 +72,7 @@ final class Model: ObservableObject {
             self.pairingNow = list
             if !list.contains(where: { $0.id == self.chosen }) { self.chosen = list.first?.id ?? "" }
         }
+        if UserDefaults.standard.bool(forKey: "signedIn"), let a = makeAccount() { a.connect() }
         // As it was when the app was last open.
         if UserDefaults.standard.bool(forKey: "sharing") { startSharing() }
     }
@@ -79,6 +91,47 @@ final class Model: ObservableObject {
         }
         b.start(queue: .main)
         browsers.append(b)
+    }
+
+    // The account
+
+    private func makeAccount() -> Account? {
+        guard let trust else { return nil }
+        guard let origin = serverOrigin(server) else { accountStatus = "Write the server as https://remote.example.com."; return nil }
+        if let account, account.origin == origin { return account }
+        account?.onChange = {}; account?.disconnect()
+        UserDefaults.standard.set(origin, forKey: "server")
+        server = origin
+        let a = Account(origin: origin, trust: trust)
+        a.onChange = { [weak self, weak a] in
+            guard let self, let a else { return }
+            self.accountState = a.state; self.accountStatus = a.problem; self.accountDevices = a.devices
+        }
+        a.onSignedIn = { UserDefaults.standard.set($0, forKey: "signedIn") }
+        a.onRevoked = { [weak self] in self?.revoked($0) }
+        account = a
+        return a
+    }
+
+    func signIn(_ provider: String) { makeAccount()?.signIn(provider: provider) { NSWorkspace.shared.open($0) } }
+    func cancelSignIn() { account?.cancelSignIn() }
+    func reconnect() { account?.connect() }
+    func signOut() {
+        account?.disconnect()
+        UserDefaults.standard.set(false, forKey: "signedIn")
+        accountStatus = "Signed out here. This Mac stays listed on the account until it is removed from another Mac."
+    }
+
+    /// The account took these devices away. Ends their sessions in both directions.
+    private func revoked(_ ids: [String]) {
+        guard let keys = trust?.revoke(ids), !keys.isEmpty else { return }
+        keys.forEach { host?.dismiss($0) }
+        if let viewing, keys.contains(viewing) { viewer?.close() }
+        refresh()
+    }
+
+    func removeFromAccount(_ d: AccountDevice) {
+        account?.revoke(d.id) { [weak self] why in if let why { self?.accountStatus = why } }
     }
 
     // Sharing this Mac
@@ -154,7 +207,12 @@ final class Model: ObservableObject {
         refresh()
     }
 
-    func online(_ d: Device) -> Bool { sharingNow.contains { $0.device == d.id } }
+    func whereabouts(_ d: Device) -> String {
+        if sharingNow.contains(where: { $0.device == d.id }) { return "Sharing now" }
+        return accountDevices.contains { $0.id == d.id && $0.online } ? "Online, but not sharing on this network" : "Not found on this network"
+    }
+    /// Computers of the account that this Mac has not paired with. The account alone gives no access.
+    var unpaired: [AccountDevice] { accountDevices.filter { d in d.canHost && !hosts.contains { $0.key == d.key } } }
 
     func pairWithEntered() {
         guard let trust, let c = PairingCode.normalize(enteredCode) else { return fail("Enter the 20 characters shown on the other Mac.") }
@@ -188,7 +246,7 @@ final class Model: ObservableObject {
         connecting = true
         viewStatus = "Connecting to \(d.name)…"; viewFailed = false
         let v = Viewer()
-        viewer = v
+        viewer = v; viewing = d.key
         // Made before connecting, so that it misses nothing.
         let view = RemoteView(viewer: v)
         v.onConnected = { [weak self] in DispatchQueue.main.async { if self?.viewer === v { self?.show(view, v, d.name) } } }
@@ -244,7 +302,7 @@ struct MainView: View {
                     HStack {
                         Label(d.name, systemImage: "laptopcomputer")
                         Spacer()
-                        Button("Remove") { m.removing = (d, true) }
+                        Button("Remove") { m.removing = .viewer(d) }
                     }
                 }
                 if m.sharing {
@@ -266,11 +324,21 @@ struct MainView: View {
                     HStack {
                         VStack(alignment: .leading) {
                             Text(d.name)
-                            Text([m.online(d) ? "Sharing now" : "Not found on this network", d.address].compactMap { $0 }.joined(separator: " · ")).font(.callout).foregroundStyle(.secondary)
+                            Text([m.whereabouts(d), d.address].compactMap { $0 }.joined(separator: " · ")).font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Remove") { m.removing = (d, false) }
+                        Button("Remove") { m.removing = .host(d) }
                         Button("Connect") { m.connect(d) }.buttonStyle(.borderedProminent).disabled(m.connecting)
+                    }
+                }
+                ForEach(m.unpaired) { d in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(d.name)
+                            Text("\(d.online ? "Online" : "Offline") · Pair first to connect").font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if d.own { Button("Remove from Account") { m.removing = .fromAccount(d) } }
                     }
                 }
                 if !m.viewStatus.isEmpty { Text(m.viewStatus).foregroundStyle(m.viewFailed ? Color.red : Color.secondary) }
@@ -282,15 +350,49 @@ struct MainView: View {
                 TextField("Pairing code", text: $m.enteredCode).onSubmit { m.pairWithEntered() }
                 HStack { Spacer(); Button("Pair and Connect") { m.pairWithEntered() }.disabled(m.connecting || m.enteredCode.isEmpty) }
             }
+            Section("Account (optional)") {
+                switch m.accountState {
+                case .signedOut:
+                    TextField("Server", text: $m.server, prompt: Text(verbatim: "https://remote.example.com"))
+                    HStack {
+                        Spacer()
+                        Button("Sign in with Google") { m.signIn("google") }
+                        Button("Sign in with Microsoft") { m.signIn("microsoft") }
+                    }.disabled(m.server.isEmpty)
+                case .signingIn:
+                    HStack { Text("Finish signing in in your browser."); Spacer(); Button("Cancel") { m.cancelSignIn() } }
+                default:
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(m.server)
+                            Text(m.accountState == .online ? "Connected" : m.accountState == .connecting ? "Connecting…" : "Not connected").font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if m.accountState == .stopped { Button("Reconnect") { m.reconnect() } }
+                        Button("Sign Out") { m.signOut() }
+                    }
+                }
+                if !m.accountStatus.isEmpty { Text(m.accountStatus).foregroundStyle(.secondary) }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 520, height: 730)
         .onAppear { m.open() }
-        .alert("Remove \(m.removing?.device.name ?? "")?", isPresented: Binding(get: { m.removing != nil }, set: { if !$0 { m.removing = nil } }), presenting: m.removing) { r in
-            Button("Remove", role: .destructive) { r.isViewer ? m.remove(viewer: r.device) : m.remove(host: r.device) }
+        .alert("Remove \(m.removing?.name ?? "")?", isPresented: Binding(get: { m.removing != nil }, set: { if !$0 { m.removing = nil } }), presenting: m.removing) { r in
+            Button("Remove", role: .destructive) {
+                switch r {
+                case .viewer(let d): m.remove(viewer: d)
+                case .host(let d): m.remove(host: d)
+                case .fromAccount(let d): m.removeFromAccount(d)
+                }
+            }
             Button("Cancel", role: .cancel) {}
         } message: { r in
-            Text(r.isViewer ? "It can no longer see or control this Mac. To connect again, it has to pair with a new code." : "It disappears from this list. To stop this Mac from controlling it, also remove this Mac there.")
+            switch r {
+            case .viewer: Text("It can no longer see or control this Mac. To connect again, it has to pair with a new code.")
+            case .host: Text("It disappears from this list. To stop this Mac from controlling it, also remove this Mac there.")
+            case .fromAccount: Text("Your other Macs will stop trusting it and end its sessions. It cannot sign in to this server again with its present key.")
+            }
         }
     }
 }

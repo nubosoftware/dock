@@ -198,3 +198,35 @@ test "a pairing code works once and for ten minutes" {
     let late = Invite.start(5_000)
     assert !late.take(600_005_000)
 }
+
+test "waits before reconnecting stay between 1 and 60 seconds" (seed: u64, mut random: std.Tape) {
+    let r = Retry.start()
+    for _ in 0..40u64 {
+        let ms = r.closed(random.pick(2).to_u32() * 1006, 1_000_000, random.pick(1_000_000_000).to_u32())
+        assert ms >= 1000 && ms <= 60_000
+    }
+}
+
+test "waits grow, and start over only after a stable connection" {
+    let top: u32 = 0xffff_ffff
+    let r = Retry.start()
+    assert r.closed(0, 0, 0) == 1000
+    assert r.failures == 1
+    for _ in 0..10u64 { let _ = r.closed(0, 0, top) }
+    assert r.failures == 6
+    // Accepted, then dropped after a second.
+    r.ready(5_000_000)
+    let _ = r.closed(1006, 6_000_000, top)
+    assert r.failures == 6
+    r.ready(5_000_000)
+    assert r.closed(1006, 35_000_000, 0) == 1000
+    assert r.failures == 1
+}
+
+test "no reconnecting after replaced, unauthorized or revoked" {
+    let r = Retry.start()
+    assert r.closed(4000, 0, 7) == 0
+    assert r.closed(4001, 0, 7) == 0
+    assert r.closed(4003, 0, 7) == 0
+    assert r.closed(4002, 0, 7) != 0
+}

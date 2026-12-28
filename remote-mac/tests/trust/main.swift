@@ -23,10 +23,11 @@ ok(Data(SHA256.hash(data: spki)).base64EncodedString().replacingOccurrences(of: 
 var o = Host.Options(identity: hostT.identity, trusted: { hostT.viewer($0)?.name }, port: 47131, loopbackOnly: true, advertise: false, dryRunInput: true)
 o.makeSource = { q, _ in TestSource(queue: q, width: 640, height: 360) }; o.makePointer = { TestPointer() }
 let host = Host(o); var status = ""; host.onStatus = { status = $0 }; try host.start()
-func view(_ t: Trust, _ key: Data, _ secs: Double = 1.5) -> (connected: Bool, frames: Int, why: String?, v: Viewer) {
+/// Waits for enough frames instead of a fixed time, because a busy computer is slow.
+func view(_ t: Trust, _ key: Data, _ secs: Double = 15) -> (connected: Bool, frames: Int, why: String?, v: Viewer) {
   let v = Viewer(); var c = false, n = 0, why: String?
   v.onConnected = { c = true }; v.onPicture = { _, _ in n += 1 }; v.onClosed = { why = $0 }
-  v.connect(to: at(47131), identity: t.identity, hostKey: key); wait(secs) { why != nil }
+  v.connect(to: at(47131), identity: t.identity, hostKey: key); wait(secs) { why != nil || n > 30 }
   return (c, n, why, v)
 }
 var r = view(viewT, hostT.identity.publicKey); ok(!r.connected && r.frames == 0 && r.why != nil, "not paired: \(r.why ?? "-")")

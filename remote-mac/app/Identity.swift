@@ -15,9 +15,9 @@ private let spkiPrefix = Data([0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0
 
 /// SHA-256 of the public key as base64url, the same as the backend's device ID.
 func deviceID(_ publicKey: Data) -> String {
-    Data(SHA256.hash(data: spkiPrefix + publicKey)).base64EncodedString()
-        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    base64url(Data(SHA256.hash(data: spkiPrefix + publicKey)))
 }
+func pointFromSPKI(_ d: Data) -> Data? { d.count == 91 && d.starts(with: spkiPrefix) ? Data(d.dropFirst(26)) : nil }
 
 /// A name from another computer, made safe to show.
 func cleanName(_ s: String) -> String {
@@ -33,11 +33,21 @@ func computerName() -> String { cleanName((SCDynamicStoreCopyComputerName(nil, n
 final class Identity {
     let publicKey: Data
     let tls: sec_identity_t
+    private let key: SecKey
     var id: String { deviceID(publicKey) }
+    var spki: Data { spkiPrefix + publicKey }
+
+    /// ECDSA with SHA-256 as raw r and s, which the backend expects.
+    func sign(_ text: String) throws -> Data {
+        var e: Unmanaged<CFError>?
+        guard let der = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, Data(text.utf8) as CFData, &e) as Data? else { throw Failure("The device key cannot sign: \(e?.takeRetainedValue().localizedDescription ?? "")") }
+        return try P256.Signing.ECDSASignature(derRepresentation: der).rawRepresentation
+    }
 
     init(key: SecKey) throws {
         guard let pub = SecKeyCopyPublicKey(key), let point = SecKeyCopyExternalRepresentation(pub, nil) as Data?, point.count == 65 else { throw Failure("The device key is not usable.") }
         publicKey = point
+        self.key = key
         func der(_ tag: UInt8, _ parts: Data...) -> Data {
             let body = parts.reduce(Data(), +), n = body.count
             return Data([tag] + (n < 128 ? [UInt8(n)] : n < 256 ? [0x81, UInt8(n)] : [0x82, UInt8(n >> 8), UInt8(n & 255)])) + body
@@ -163,6 +173,16 @@ final class Trust {
     func add(viewer d: Device) throws { try change { $0.viewers.removeAll { $0.key == d.key }; $0.viewers.append(d) } }
     func add(host d: Device) throws { try change { $0.hosts.removeAll { $0.key == d.key }; $0.hosts.append(d) } }
     func removeViewer(_ key: Data) throws { try change { $0.viewers.removeAll { $0.key == key } } }
+    /// Takes effect even if it cannot be saved. The service repeats the list at each connection. Returns the keys that were removed.
+    func revoke(_ ids: [String]) -> [Data] {
+        lock.lock(); defer { lock.unlock() }
+        let gone = Set(ids), old = saved
+        saved.viewers.removeAll { gone.contains($0.id) }
+        saved.hosts.removeAll { gone.contains($0.id) }
+        let keys = (old.viewers + old.hosts).filter { gone.contains($0.id) }.map(\.key)
+        if !keys.isEmpty, let d = try? JSONEncoder().encode(saved) { try? vault.save(d) }
+        return keys
+    }
     func removeHost(_ key: Data) throws { try change { $0.hosts.removeAll { $0.key == key } } }
 }
 
