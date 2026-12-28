@@ -32,3 +32,24 @@ pub fn held_apply(mut h: rd.Held, e: rd.Input) { h.apply(e) }
 
 @export("rd_held_release")
 pub fn held_release(mut h: rd.Held, mut e: rd.Input) -> u32 { flag(h.release(mut e)) }
+
+@export("rd_put_pointer")
+pub fn put_pointer(p: rd.Pointer, mut out: [u8]) -> u32 { flag(rd.put_pointer(p, mut out)) }
+
+@export("rd_parse_pointer")
+pub fn parse_pointer(src: [u8], mut p: rd.Pointer) -> u32 { flag(rd.parse_pointer(src, mut p)) }
+
+@export("rd_put_shape")
+pub fn put_shape(s: rd.Shape, mut out: [u8]) -> u32 { flag(rd.put_shape(s, mut out)) }
+
+@export("rd_parse_shape")
+pub fn parse_shape(src: [u8], mut s: rd.Shape) -> u32 { flag(rd.parse_shape(src, mut s)) }
+
+@export("rd_tracker_start")
+pub fn tracker_start(mut t: rd.Tracker) { t = rd.Tracker.start() }
+
+@export("rd_tracker_viewer_moved")
+pub fn tracker_viewer_moved(mut t: rd.Tracker, x: u32, y: u32, now_us: u64) { t.viewer_moved(x, y, now_us) }
+
+@export("rd_tracker_observe")
+pub fn tracker_observe(mut t: rd.Tracker, x: u32, y: u32, visible: u32, now_us: u64) -> u32 { flag(t.observe(x, y, visible != 0, now_us)) }

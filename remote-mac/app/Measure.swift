@@ -1,7 +1,7 @@
 // Command-line measurement over 127.0.0.1. The code comes from RD_CODE, so that it is not in the process list.
 //   measure-host PORT WIDTH HEIGHT SECONDS [screen]   test picture, or the real screen
 //   measure-view PORT SECONDS                          no window; sends harmless pointer moves
-import ApplicationServices
+import AppKit
 import Foundation
 import Network
 
@@ -16,12 +16,14 @@ func ms(_ v: [UInt32], _ q: Double) -> String {
 
 func measure(_ a: [String]) -> Int32 {
     setvbuf(stdout, nil, _IOLBF, 0)
+    // The built-in cursors are empty until the application object exists.
+    _ = NSApplication.shared
     guard let raw = ProcessInfo.processInfo.environment["RD_CODE"], let code = PairingCode.normalize(raw), a.count >= 3, let port = UInt16(a[1]) else { print("bad arguments"); return 2 }
     if a[0] == "measure-host", a.count >= 5, let w = Int(a[2]), let h = Int(a[3]), let secs = Double(a[4]) {
         var o = Host.Options(code: code, port: port)
         o.lowLatency = ProcessInfo.processInfo.environment["RD_STANDARD"] == nil
         o.loopbackOnly = true; o.advertise = false; o.dryRunInput = true
-        if a.last != "screen" { o.makeSource = { TestSource(queue: $0, width: w, height: h) } }
+        if a.last != "screen" { o.makeSource = { q, _ in TestSource(queue: q, width: w, height: h) }; o.makePointer = { TestPointer() } }
         print("host: screen permission=\(CGPreflightScreenCaptureAccess()) control permission=\(AXIsProcessTrusted())")
         if a.last == "screen" && !CGPreflightScreenCaptureAccess() { print("host: screen recording is not allowed"); return 3 }
         let host = Host(o)
@@ -41,17 +43,23 @@ func measure(_ a: [String]) -> Int32 {
     let v = Viewer()
     var why: String?
     v.onConnected = { print("view: connected") }
+    var pointerUs: [UInt32] = [], shapes = 0
+    v.onPointer = { pointerUs.append(UInt32(clamping: nowUs() - $1)) }
+    v.onShape = { _, _ in shapes += 1 }
     v.onClosed = { why = $0; print("view: closed: \($0)") }
     v.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!), code: code)
     let c0 = cpuSeconds(), end = Date().addingTimeInterval(secs)
     var n: UInt32 = 0
     while Date() < end && why == nil {
         n += 1
-        v.send(rd_Input(kind: UInt32(IN_MOVE), x: n % 65536, y: n % 65536, code: 0, mods: 0, clicks: 0, dx: 0, dy: 0))
+        // Still every other second, because the host does not send the pointer while the viewer moves it.
+        if n / 60 % 2 == 0 { v.send(rd_Input(kind: UInt32(IN_MOVE), x: n % 65536, y: n % 65536, code: 0, mods: 0, clicks: 0, dx: 0, dy: 0)) }
         Thread.sleep(forTimeInterval: 1.0 / 60)
     }
     let l = v.takeLatencies()
     print(String(format: "view: decoded=%d cpu=%.1f%% of one core", l.count, (cpuSeconds() - c0) / secs * 100))
     print("view: capture to decoded ms p50=\(ms(l, 0.5)) p95=\(ms(l, 0.95)) p99=\(ms(l, 0.99))")
+    let p = v.queue.sync { pointerUs }
+    print("view: pointer places=\(p.count) shapes=\(shapes), sent to received ms p50=\(ms(p, 0.5)) p95=\(ms(p, 0.95))")
     return l.isEmpty ? 1 : 0
 }

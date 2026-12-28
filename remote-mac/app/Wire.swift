@@ -104,7 +104,7 @@ final class Peer {
         }
     }
 
-    func send(kind: Int, flags: UInt32 = 0, id: UInt32 = 0, time: UInt64 = 0, body: Data = Data()) {
+    func send(kind: Int, flags: UInt32 = 0, id: UInt32 = 0, time: UInt64 = 0, body: Data = Data(), sent: (() -> Void)? = nil) {
         if closed || !ready { return }
         var h = rd_Header(kind: UInt32(kind), flags: flags, len: UInt32(body.count), id: id, time_us: time)
         var out = Data(count: 24)
@@ -112,7 +112,7 @@ final class Peer {
         out.append(body)
         bytesSent += out.count
         connection.send(content: out, completion: .contentProcessed { [weak self] e in
-            if e != nil { self?.close("The other Mac disconnected.") }
+            if e != nil { self?.close("The other Mac disconnected.") } else { sent?() }
         })
     }
 

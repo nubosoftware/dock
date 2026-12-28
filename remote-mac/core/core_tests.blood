@@ -101,3 +101,65 @@ test "everything held is released once" {
     assert h.release(mut e) && e.kind == BUTTON_UP && e.code == 0
     assert !h.release(mut e)
 }
+
+test "pointer round trip, and bad ones are refused" {
+    let b: [u8; 12] = [0u8; 12]
+    let g = Pointer { x: 0, y: 0, state: 0 }
+    assert put_pointer(Pointer { x: 65535, y: 7, state: 3 }, mut b)
+    assert parse_pointer(b, mut g)
+    assert g.x == 65535 && g.y == 7 && g.state == 3
+    std.bytes.store_u32_le_slice(mut b, 0, 65536)
+    assert !parse_pointer(b, mut g)
+    std.bytes.store_u32_le_slice(mut b, 0, 1)
+    std.bytes.store_u32_le_slice(mut b, 8, 4)
+    assert !parse_pointer(b, mut g)
+}
+
+test "a pointer picture must hold exactly the pixels it promises" {
+    // 2 x 3 pixels.
+    let b: [u8; 44] = [0u8; 44]
+    let g = Shape { width: 0, height: 0, hot_x: 0, hot_y: 0, scale: 0 }
+    assert put_shape(Shape { width: 2, height: 3, hot_x: 1, hot_y: 3, scale: 2 }, mut b)
+    assert parse_shape(b, mut g)
+    assert g.width == 2 && g.height == 3 && g.hot_x == 1 && g.hot_y == 3 && g.scale == 2
+    std.bytes.store_u32_le_slice(mut b, 0, 3)
+    assert !parse_shape(b, mut g)
+    // Would wrap round to a small size if the sides were not checked first.
+    std.bytes.store_u32_le_slice(mut b, 0, 0x4000_0002)
+    assert !parse_shape(b, mut g)
+    assert !put_shape(Shape { width: 257, height: 1, hot_x: 0, hot_y: 0, scale: 1 }, mut b)
+    assert !put_shape(Shape { width: 2, height: 3, hot_x: 3, hot_y: 0, scale: 1 }, mut b)
+    assert !put_shape(Shape { width: 2, height: 3, hot_x: 0, hot_y: 0, scale: 0 }, mut b)
+}
+
+test "only the host sends the pointer" {
+    let b: [u8; 24] = [0u8; 24]
+    let g = blank_header()
+    assert put_header(Header { kind: POINTER, flags: 0, len: 12, id: 0, time_us: 0 }, mut b)
+    assert parse_header(b, false, mut g)
+    assert !parse_header(b, true, mut g)
+    assert put_header(Header { kind: SHAPE, flags: 0, len: 20 + 256 * 256 * 4, id: 0, time_us: 0 }, mut b)
+    assert parse_header(b, false, mut g)
+    assert !parse_header(b, true, mut g)
+    assert put_header(Header { kind: SHAPE, flags: 0, len: 21 + 256 * 256 * 4, id: 0, time_us: 0 }, mut b)
+    assert !parse_header(b, false, mut g)
+}
+
+test "the viewer hears about the host's moves but not its own" {
+    let t = Tracker.start()
+    let now: u64 = 1_000_000
+    // Always told once, so that it can draw the pointer at the start.
+    assert t.observe(500, 500, true, now)
+    assert !t.observe(500, 500, true, now + 16_000)
+    t.viewer_moved(9000, 9000, now + 20_000)
+    // The old place, seen before the move took effect.
+    assert !t.observe(500, 500, true, now + 21_000)
+    // The new place, rounded.
+    assert !t.observe(9020, 8990, true, now + 400_000)
+    assert t.observe(12_000, 9000, true, now + 416_000)
+    assert !t.observe(12_000, 9000, true, now + 432_000)
+    // Off to another display and back.
+    assert t.observe(65535, 9000, false, now + 448_000)
+    assert !t.observe(65535, 100, false, now + 464_000)
+    assert t.observe(65535, 100, true, now + 480_000)
+}

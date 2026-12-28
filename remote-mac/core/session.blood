@@ -112,3 +112,45 @@ pub fn Held.release(mut h: Held, mut e: Input) -> bool {
     h.apply(e)
     true
 }
+
+/// Decides when the viewer must be told where the pointer is. It already knows about its own
+/// moves, and sending those back would make the pointer jump to where it was a moment ago.
+@repr(C) @derive(Copy)
+pub struct Tracker {
+    /// Where the viewer believes the pointer is.
+    pub x: u32
+    pub y: u32
+    pub visible: u32
+    pub told: u32
+    pub viewer_us: u64
+}
+
+/// Time for the viewer's last move to take effect on the host.
+priv const QUIET_US: u64 = 150_000
+/// About one point. The host rounds positions.
+priv const SLACK: u32 = 64
+
+pub fn Tracker.start() -> Tracker { Tracker { x: 0, y: 0, visible: 0, told: 0, viewer_us: 0 } }
+
+pub fn Tracker.viewer_moved(mut t: Tracker, x: u32, y: u32, now_us: u64) {
+    t.x = x
+    t.y = y
+    t.visible = 1
+    t.viewer_us = now_us
+}
+
+priv fn apart(a: u32, b: u32) -> bool { std.num.max(a, b) - std.num.min(a, b) > SLACK }
+
+/// Takes the pointer's real place. True when the viewer must be told.
+pub fn Tracker.observe(mut t: Tracker, x: u32, y: u32, visible: bool, now_us: u64) -> bool {
+    let seen: u32 = if visible { 1 } else { 0 }
+    if t.told != 0 {
+        if now_us < t.viewer_us + QUIET_US { return false }
+        if seen == t.visible && (!visible || (!apart(x, t.x) && !apart(y, t.y))) { return false }
+    }
+    t.x = x
+    t.y = y
+    t.visible = seen
+    t.told = 1
+    true
+}

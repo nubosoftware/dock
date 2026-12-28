@@ -7,6 +7,8 @@ import VideoToolbox
 final class Viewer {
     let queue = DispatchQueue(label: "blood.remote.viewer", qos: .userInteractive)
     var onPicture: (CVPixelBuffer, UInt64) -> Void = { _, _ in }
+    var onPointer: (rd_Pointer, UInt64) -> Void = { _, _ in }
+    var onShape: (CGImage, rd_Shape) -> Void = { _, _ in }
     var onConnected: () -> Void = {}
     var onClosed: (String) -> Void = { _ in }
     private var peer: Peer?
@@ -55,6 +57,10 @@ final class Viewer {
         switch Int(h.kind) {
         case Int(MSG_CONFIG): configure(body)
         case Int(MSG_FRAME): decode(h, body)
+        case Int(MSG_POINTER):
+            var p = rd_Pointer()
+            if body.withUnsafeBytes({ rd_parse_pointer($0.bindMemory(to: UInt8.self).baseAddress, body.count, &p) }) == 1 { onPointer(p, h.time_us) }
+        case Int(MSG_SHAPE): if let (image, s) = readShape(body) { onShape(image, s) }
         default: break
         }
     }
@@ -128,6 +134,12 @@ final class RemoteView: NSView {
     private var picture = CGSize(width: 16, height: 10)
     private var scroll = CGPoint.zero
     private var place: (UInt32, UInt32) = (0, 0)
+    /// The host's pointer, drawn here only when this Mac's own pointer does not stand for it.
+    private let drawn = CALayer()
+    private var shape = rd_Shape(), hostPointer = rd_Pointer()
+    private var remoteCursor = NSCursor.arrow
+    private static let noCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }, hotSpot: .zero)
+    private var controls: Bool { hostPointer.state & 2 != 0 }
 
     init(viewer: Viewer) {
         self.viewer = viewer
@@ -136,6 +148,10 @@ final class RemoteView: NSView {
         layer?.backgroundColor = NSColor.black.cgColor
         video.videoGravity = .resizeAspect
         layer?.addSublayer(video)
+        drawn.isHidden = true
+        layer?.addSublayer(drawn)
+        viewer.onPointer = { [weak self] p, _ in DispatchQueue.main.async { self?.hostMoved(p) } }
+        viewer.onShape = { [weak self] image, s in DispatchQueue.main.async { self?.shapeChanged(image, s) } }
         viewer.onPicture = { [weak self] image, _ in self?.show(image) }
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -153,7 +169,7 @@ final class RemoteView: NSView {
         if r.status == .failed { r.flush() }
         r.enqueue(s)
         let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
-        DispatchQueue.main.async { if self.picture != size { self.picture = size; self.window?.contentAspectRatio = size } }
+        DispatchQueue.main.async { if self.picture != size { self.picture = size; self.window?.contentAspectRatio = size; self.placePointer(); self.updateCursor() } }
     }
 
     override func layout() {
@@ -161,6 +177,54 @@ final class RemoteView: NSView {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         video.frame = bounds
         CATransaction.commit()
+        placePointer()
+    }
+
+    private var videoRect: CGRect { AVMakeRect(aspectRatio: picture, insideRect: bounds) }
+
+    private func hostMoved(_ p: rd_Pointer) {
+        hostPointer = p
+        drawn.isHidden = p.state & 1 == 0
+        placePointer()
+        updateCursor()
+    }
+
+    private func shapeChanged(_ image: CGImage, _ s: rd_Shape) {
+        shape = s
+        let k = Double(s.scale), size = NSSize(width: Double(s.width) / k, height: Double(s.height) / k)
+        remoteCursor = NSCursor(image: NSImage(cgImage: image, size: size), hotSpot: NSPoint(x: Double(s.hot_x) / k, y: Double(s.hot_y) / k))
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        drawn.contents = image
+        CATransaction.commit()
+        placePointer()
+        updateCursor()
+    }
+
+    private func placePointer() {
+        guard shape.scale > 0 else { return }
+        let r = videoRect, k = Double(shape.scale), w = Double(shape.width) / k, h = Double(shape.height) / k
+        let x = r.minX + Double(hostPointer.x) / 65535 * r.width, y = r.maxY - Double(hostPointer.y) / 65535 * r.height
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        drawn.frame = CGRect(x: x - Double(shape.hot_x) / k, y: y + Double(shape.hot_y) / k - h, width: w, height: h)
+        CATransaction.commit()
+    }
+
+    /// Only one pointer shows over the video: this Mac's own with the remote shape, or the drawn one.
+    private var cursor: NSCursor { !controls ? .arrow : drawn.isHidden ? remoteCursor : Self.noCursor }
+    override func resetCursorRects() { addCursorRect(videoRect, cursor: cursor) }
+    private func updateCursor() {
+        guard let window else { return }
+        window.invalidateCursorRects(for: self)
+        // Those do not take effect during a drag.
+        if NSEvent.pressedMouseButtons != 0, window.isKeyWindow, videoRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) { cursor.set() }
+    }
+    /// This Mac's pointer takes over from the drawn one.
+    private func tookOver() {
+        guard controls, !drawn.isHidden else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        drawn.isHidden = true
+        CATransaction.commit()
+        updateCursor()
     }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -172,7 +236,8 @@ final class RemoteView: NSView {
 
     private func send(_ kind: Int, _ e: NSEvent, code: Int = 0, clicks: Int = 0, dx: Int32 = 0, dy: Int32 = 0) {
         if e.type != .keyDown && e.type != .keyUp && e.type != .flagsChanged {
-            let r = AVMakeRect(aspectRatio: picture, insideRect: bounds), p = convert(e.locationInWindow, from: nil)
+            tookOver()
+            let r = videoRect, p = convert(e.locationInWindow, from: nil)
             guard r.width > 1, r.height > 1 else { return }
             place = (UInt32(max(0, min(1, (p.x - r.minX) / r.width)) * 65535), UInt32(max(0, min(1, (r.maxY - p.y) / r.height)) * 65535))
         }

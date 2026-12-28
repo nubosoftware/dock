@@ -18,7 +18,8 @@ final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStreamDelegat
     private let queue: DispatchQueue
     private var stream: SCStream?
     private var stopped = false
-    init(queue: DispatchQueue) { self.queue = queue }
+    private let showsPointer: Bool
+    init(queue: DispatchQueue, showsPointer: Bool) { self.queue = queue; self.showsPointer = showsPointer }
 
     func start() {
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
@@ -39,7 +40,7 @@ final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStreamDelegat
                 c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 c.minimumFrameInterval = CMTime(value: 1, timescale: 60)
                 c.queueDepth = 6
-                c.showsCursor = true
+                c.showsCursor = self.showsPointer
                 let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: c, delegate: self)
                 do { try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue) } catch {
                     self.onStop?("Cannot capture the screen: \(error.localizedDescription)")
@@ -226,7 +227,9 @@ final class Host {
         var dryRunInput = false
         var bitrate: UInt32 = 30_000_000
         var lowLatency = true
-        var makeSource: (DispatchQueue) -> FrameSource = { ScreenSource(queue: $0) }
+        /// The second value says whether the video must contain the pointer.
+        var makeSource: (DispatchQueue, Bool) -> FrameSource = { ScreenSource(queue: $0, showsPointer: $1) }
+        var makePointer: () -> PointerSource? = { SystemPointer() }
     }
     let queue = DispatchQueue(label: "blood.remote.host", qos: .userInteractive)
     var onStatus: (String) -> Void = { _ in }
@@ -235,6 +238,10 @@ final class Host {
     private var pending: [ObjectIdentifier: Peer] = [:]
     private var peer: Peer?
     private var source: FrameSource?
+    private var pointer: PointerSource?
+    private var pointerTimer: DispatchSourceTimer?
+    private var tracker = rd_Tracker()
+    private var lastShape = Data(), pointerTicks = 0, pointerBusy = 0
     private var encoder = Encoder()
     private var pacer = rd_Pacer()
     private let input: InputPlayer
@@ -295,7 +302,9 @@ final class Host {
         rd_pacer_start(options.bitrate, &pacer)
         p.onMessage = { [weak self] h, body in self?.handle(h, body) }
         p.onClose = { [weak self, weak p] _ in if let self, let p, self.peer === p { self.end() } }
-        let s = options.makeSource(queue)
+        pointer = options.makePointer()
+        startPointer()
+        let s = options.makeSource(queue, pointer == nil)
         s.onFrame = { [weak self] b, t in self?.offer(b, t) }
         s.onStop = { [weak self] why in self?.onStatus(why); self?.peer?.close(why) }
         source = s
@@ -307,10 +316,45 @@ final class Host {
         generation += 1
         peer = nil
         source?.stop(); source = nil
+        pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
         encoder.stop()
         waiting = nil
         input.releaseAll()
         if listener != nil { onStatus("Waiting for a viewer on port \(listener?.port?.rawValue ?? 0)") }
+    }
+
+    private func startPointer() {
+        guard pointer != nil else { return }
+        rd_tracker_start(&tracker)
+        lastShape = Data(); pointerTicks = 0; pointerBusy = 0
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: .microseconds(16_667), leeway: .milliseconds(2))
+        t.setEventHandler { [weak self] in self?.sendPointer() }
+        t.resume()
+        pointerTimer = t
+    }
+
+    /// The place 60 times a second and the shape 20 times, each only when it changed.
+    private func sendPointer() {
+        // Wait while the connection has not taken the last one, so that a stalled link does not collect many.
+        guard let pointer, let peer, pointerBusy == 0 else { return }
+        let g = generation
+        func send(_ kind: Int, _ body: Data) {
+            pointerBusy += 1
+            peer.send(kind: kind, time: nowUs(), body: body) { [weak self] in if let self, self.generation == g { self.pointerBusy -= 1 } }
+        }
+        pointerTicks += 1
+        if pointerTicks % 3 == 1, let s = pointer.shape(), s != lastShape {
+            lastShape = s
+            send(MSG_SHAPE, s)
+        }
+        let p = pointer.place()
+        if rd_tracker_observe(&tracker, p.x, p.y, p.visible ? 1 : 0, nowUs()) == 1 {
+            var m = rd_Pointer(x: p.x, y: p.y, state: (p.visible ? 1 : 0) | (options.allowControl ? 2 : 0))
+            var body = Data(count: 12)
+            guard body.withUnsafeMutableBytes({ rd_put_pointer(&m, $0.bindMemory(to: UInt8.self).baseAddress, 12) }) == 1 else { return }
+            send(MSG_POINTER, body)
+        }
     }
 
     private func handle(_ h: rd_Header, _ body: Data) {
@@ -325,7 +369,10 @@ final class Host {
         case Int(MSG_EVENT):
             guard options.allowControl else { return }
             var e = rd_Input()
-            if body.withUnsafeBytes({ rd_parse_input($0.bindMemory(to: UInt8.self).baseAddress, body.count, &e) }) == 1 { input.play(e) }
+            if body.withUnsafeBytes({ rd_parse_input($0.bindMemory(to: UInt8.self).baseAddress, body.count, &e) }) == 1 {
+                input.play(e)
+                if e.kind != IN_KEY_DOWN && e.kind != IN_KEY_UP { rd_tracker_viewer_moved(&tracker, e.x, e.y, nowUs()) }
+            }
         case Int(MSG_KEY_REQUEST):
             needKey = true
             pump()

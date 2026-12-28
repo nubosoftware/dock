@@ -4,7 +4,7 @@ One app that shares a Mac's screen or controls another Mac. Apple silicon, macOS
 
 | Folder | What |
 |---|---|
-| `core/` | Blood: message format and checks, input validation, frame pacing, bit rate, held keys. Has no macOS code, so that a Windows app can use it too. |
+| `core/` | Blood: message format and checks, input validation, frame pacing, bit rate, held keys, pointer tracking. Has no macOS code, so that a Windows app can use it too. |
 | `app/` | Swift: screen capture, video hardware, connection, input playback, window. |
 
 ## Build and test
@@ -25,6 +25,8 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Video is HEVC from the Mac's video hardware. Nothing is captured until a viewer connects.
 - The host skips frames when the viewer falls behind, so delay does not build up.
 - TLS 1.2 with a key made from a random 100-bit pairing code, by Apple's Network framework. A new code each time sharing starts.
+- The pointer is not in the video. While the viewer controls, its own pointer takes the remote shape, so it moves without delay. When someone moves the pointer on the shared Mac, the viewer draws it there.
+- The pointer's shape comes from `NSCursor.currentSystem`. Apple says a future macOS will return nil; the pointer then goes back into the video.
 - One viewer at a time. A new viewer with the code takes over.
 
 ## Limits

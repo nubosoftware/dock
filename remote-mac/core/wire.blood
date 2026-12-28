@@ -6,12 +6,14 @@ namespace rd
 
 pub const HEADER: u64 = 24
 pub const INPUT: u64 = 32
-priv const MAGIC_VERSION: u32 = 0x0001_5244
+priv const MAGIC_VERSION: u32 = 0x0002_5244
 pub const MAX_FRAME: u32 = 16_777_216
 
 /// Host to viewer.
 pub const CONFIG: u32 = 1
 pub const FRAME: u32 = 2
+pub const POINTER: u32 = 6
+pub const SHAPE: u32 = 7
 /// Viewer to host.
 pub const ACK: u32 = 3
 pub const EVENT: u32 = 4
@@ -53,6 +55,7 @@ priv fn length_ok(kind: u32, from_viewer: bool, len: u32) -> bool {
         return (kind == ACK && len == 0) || (kind == EVENT && len == 32) || (kind == KEY_REQUEST && len == 0)
     }
     (kind == CONFIG && len > 0 && len <= 4096) || (kind == FRAME && len > 0 && len <= MAX_FRAME)
+        || (kind == POINTER && len == 12) || (kind == SHAPE && len > 20 && len <= 20 + MAX_SHAPE * MAX_SHAPE * 4)
 }
 
 pub fn put_header(h: Header, mut out: [u8]) -> bool {
@@ -127,5 +130,82 @@ pub fn parse_input(src: [u8], mut e: Input) -> bool {
     }
     if !input_ok(got) { return false }
     e = got
+    true
+}
+
+/// Where the pointer is on the host, when the viewer did not put it there.
+@repr(C) @derive(Copy)
+pub struct Pointer {
+    pub x: u32
+    pub y: u32
+    /// Bit 0: on the shared screen. Bit 1: the viewer may control this computer.
+    pub state: u32
+}
+
+pub const POINTER_SIZE: u64 = 12
+
+pub fn put_pointer(p: Pointer, mut out: [u8]) -> bool {
+    if out.len() < POINTER_SIZE || p.x > 65535 || p.y > 65535 || p.state > 3 { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, p.x)
+    std.bytes.store_u32_le_slice(mut out, 4, p.y)
+    std.bytes.store_u32_le_slice(mut out, 8, p.state)
+    true
+}
+
+pub fn parse_pointer(src: [u8], mut p: Pointer) -> bool {
+    if src.len() != POINTER_SIZE { return false }
+    let got = Pointer {
+        x: std.bytes.load_u32_le(src, 0),
+        y: std.bytes.load_u32_le(src, 4),
+        state: std.bytes.load_u32_le(src, 8),
+    }
+    if got.x > 65535 || got.y > 65535 || got.state > 3 { return false }
+    p = got
+    true
+}
+
+/// The pointer's picture. After these fields come `width * height` pixels, 4 bytes each: blue,
+/// green, red, alpha, with the colors already multiplied by alpha.
+@repr(C) @derive(Copy)
+pub struct Shape {
+    pub width: u32
+    pub height: u32
+    pub hot_x: u32
+    pub hot_y: u32
+    /// Pixels per point.
+    pub scale: u32
+}
+
+pub const SHAPE_HEADER: u64 = 20
+/// Longest side in pixels.
+pub const MAX_SHAPE: u32 = 256
+
+priv fn shape_ok(s: Shape) -> bool {
+    s.width >= 1 && s.width <= MAX_SHAPE && s.height >= 1 && s.height <= MAX_SHAPE
+        && s.hot_x <= s.width && s.hot_y <= s.height && s.scale >= 1 && s.scale <= 2
+}
+
+pub fn put_shape(s: Shape, mut out: [u8]) -> bool {
+    if out.len() < SHAPE_HEADER || !shape_ok(s) { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, s.width)
+    std.bytes.store_u32_le_slice(mut out, 4, s.height)
+    std.bytes.store_u32_le_slice(mut out, 8, s.hot_x)
+    std.bytes.store_u32_le_slice(mut out, 12, s.hot_y)
+    std.bytes.store_u32_le_slice(mut out, 16, s.scale)
+    true
+}
+
+/// `src` is the whole message. True only when it holds exactly the pixels it promises.
+pub fn parse_shape(src: [u8], mut s: Shape) -> bool {
+    if src.len() < SHAPE_HEADER { return false }
+    let got = Shape {
+        width: std.bytes.load_u32_le(src, 0),
+        height: std.bytes.load_u32_le(src, 4),
+        hot_x: std.bytes.load_u32_le(src, 8),
+        hot_y: std.bytes.load_u32_le(src, 12),
+        scale: std.bytes.load_u32_le(src, 16),
+    }
+    if !shape_ok(got) || src.len() != SHAPE_HEADER + (got.width * got.height * 4).to_u64() { return false }
+    s = got
     true
 }
