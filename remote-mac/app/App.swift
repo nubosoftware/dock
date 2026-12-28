@@ -62,6 +62,11 @@ final class Model: ObservableObject {
     @Published var alwaysRelay = UserDefaults.standard.bool(forKey: "alwaysRelay") { didSet { UserDefaults.standard.set(alwaysRelay, forKey: "alwaysRelay") } }
     private var relayHost: RelayHost?
     private var connector: Connector?
+    /// Opens at login and stays awake on power, so that this Mac can be reached when nobody is there.
+    @Published var unattended = UserDefaults.standard.bool(forKey: "unattended")
+    @Published var unattendedStatus = ""
+    @Published var connectedViewer: String?
+    private let awake = Awake()
     private var window: NSWindow?
     private var closer: WindowCloser?
 
@@ -78,6 +83,8 @@ final class Model: ObservableObject {
             if !list.contains(where: { $0.id == self.chosen }) { self.chosen = list.first?.id ?? "" }
         }
         if UserDefaults.standard.bool(forKey: "signedIn"), let a = makeAccount() { a.connect() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.account?.refresh() }
+        if unattended && !LoginItem.on { unattendedStatus = LoginItem.waits ? "Allow Blood Remote under General > Login Items & Extensions." : "It no longer opens at login. Turn this off and on again." }
         // As it was when the app was last open.
         if UserDefaults.standard.bool(forKey: "sharing") { startSharing() }
     }
@@ -171,10 +178,29 @@ final class Model: ObservableObject {
                 self.showCode(port)
             }
         }
-        do { try h.start(); host = h; sharing = true } catch { hostStatus = "Cannot share: \(error.localizedDescription)" }
+        h.onViewer = { [weak self] name in
+            DispatchQueue.main.async {
+                self?.connectedViewer = name
+                self?.awake.session(name != nil)
+            }
+        }
+        do { try h.start(); host = h; sharing = true; awake.stayAwake(unattended) } catch { hostStatus = "Cannot share: \(error.localizedDescription)" }
     }
 
+    func setUnattended(_ on: Bool) {
+        do {
+            try LoginItem.set(on)
+            unattended = on
+            UserDefaults.standard.set(on, forKey: "unattended")
+            unattendedStatus = on && LoginItem.waits ? "Allow Blood Remote under General > Login Items & Extensions." : ""
+        } catch { unattendedStatus = "macOS did not change it: \(error.localizedDescription)" }
+        awake.stayAwake(unattended && sharing)
+    }
+
+    func disconnectViewer() { host?.disconnect() }
+
     func stopSharing() {
+        awake.stayAwake(false)
         UserDefaults.standard.set(false, forKey: "sharing")
         hideCode()
         relayHost?.stop()
@@ -254,22 +280,27 @@ final class Model: ObservableObject {
     func connect(_ d: Device) {
         connector?.onEnd = { _ in }; connector?.cancel(); connector = nil
         window?.delegate = nil; window?.close(); window = nil
-        var target = sharingNow.first { $0.device == d.id }?.endpoint
-        if target == nil, let a = d.address, let port = NWEndpoint.Port(rawValue: d.port ?? sharingPort) { target = .hostPort(host: NWEndpoint.Host(a), port: port) }
         guard let trust else { return }
         connecting = true; viewFailed = false
-        let c = Connector(to: d, direct: target, trust: trust, account: account, alwaysRelay: alwaysRelay)
+        let direct = { [weak self] () -> NWEndpoint? in
+            if let e = self?.sharingNow.first(where: { $0.device == d.id })?.endpoint { return e }
+            guard let a = d.address, let port = NWEndpoint.Port(rawValue: d.port ?? sharingPort) else { return nil }
+            return .hostPort(host: NWEndpoint.Host(a), port: port)
+        }
+        let c = Connector(to: d, direct: direct, trust: trust, account: account, alwaysRelay: alwaysRelay)
         connector = c; viewing = d.key
-        var view: RemoteView?
+        // `shown` stays on screen, dimmed, until a new view is connected.
+        var view: RemoteView?, shown: RemoteView?
         c.prepare = { view = RemoteView(viewer: $0) }
+        c.onLost = { [weak self] why in shown?.lost(); self?.viewStatus = "\(why) Reconnecting…" }
         c.onStatus = { [weak self] in self?.viewStatus = $0 }
-        c.onConnected = { [weak self, weak c] v, route in if let self, let c, self.connector === c, let view { self.show(view, v, d.name, route) } }
+        c.onConnected = { [weak self, weak c] v, route in if let self, let c, self.connector === c, let view { shown = view; self.show(view, d.name, route) } }
         c.onEnd = { [weak self, weak c] why in
             guard let self, let c, self.connector === c else { return }
             self.connecting = false
             self.fail(why)
             self.connector = nil; self.viewing = nil
-            view = nil
+            view = nil; shown = nil
             self.window?.delegate = nil
             self.window?.close()
             self.window = nil
@@ -277,21 +308,24 @@ final class Model: ObservableObject {
         c.start()
     }
 
-    private func show(_ view: RemoteView, _ v: Viewer, _ name: String, _ route: Route) {
+    private func show(_ view: RemoteView, _ name: String, _ route: Route) {
         connecting = false
         viewStatus = "Connected to \(name) (\(route.rawValue))"
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let old = window
+        let w = old ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = name
         w.subtitle = route.rawValue
-        w.isReleasedWhenClosed = false
-        w.collectionBehavior = [.fullScreenPrimary]
         w.contentView = view
-        let c = WindowCloser(closed: { v.close() }, blurred: { [weak view] in view?.releaseAll() })
+        let c = WindowCloser(closed: { [weak self] in self?.connector?.cancel() }, blurred: { [weak view] in view?.releaseAll() })
         w.delegate = c
         closer = c
         window = w
-        w.center()
-        w.makeKeyAndOrderFront(nil)
+        if old == nil {
+            w.isReleasedWhenClosed = false
+            w.collectionBehavior = [.fullScreenPrimary]
+            w.center()
+            w.makeKeyAndOrderFront(nil)
+        }
         w.makeFirstResponder(view)
     }
 }
@@ -304,13 +338,18 @@ final class WindowCloser: NSObject, NSWindowDelegate {
 }
 
 struct MainView: View {
-    @StateObject var m = Model()
+    @ObservedObject var m: Model
 
     var body: some View {
         Form {
             Section("Share this Mac") {
                 Toggle("Let paired Macs see this screen", isOn: Binding(get: { m.sharing }, set: { $0 ? m.startSharing() : m.stopSharing() }))
                 Toggle("Also allow mouse and keyboard control", isOn: $m.allowControl).disabled(m.sharing)
+                Toggle(isOn: Binding(get: { m.unattended }, set: { m.setUnattended($0) })) {
+                    Text("Unattended access")
+                    Text("Opens at login, and keeps this Mac awake while it shares and has power. Sharing continues when this window is closed.").font(.callout).foregroundStyle(.secondary)
+                }
+                if !m.unattendedStatus.isEmpty { Text(m.unattendedStatus).foregroundStyle(.red) }
                 if !m.hostStatus.isEmpty { Text(m.hostStatus).foregroundStyle(.secondary) }
                 ForEach(m.viewers) { d in
                     HStack {
@@ -392,7 +431,6 @@ struct MainView: View {
         }
         .formStyle(.grouped)
         .frame(width: 520, height: 730)
-        .onAppear { m.open() }
         .alert("Remove \(m.removing?.name ?? "")?", isPresented: Binding(get: { m.removing != nil }, set: { if !$0 { m.removing = nil } }), presenting: m.removing) { r in
             Button("Remove", role: .destructive) {
                 switch r {
@@ -413,25 +451,46 @@ struct MainView: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var window: NSWindow?
+    private let model = Model()
+    private var window: NSWindow?, status: StatusItem?
+
     func applicationDidFinishLaunching(_ n: Notification) {
-        let menu = NSMenu(), app = NSMenuItem(), edit = NSMenuItem()
+        let atLogin = LoginItem.launchedNow
+        let menu = NSMenu(), app = NSMenuItem(), edit = NSMenuItem(), win = NSMenuItem()
         app.submenu = NSMenu()
         app.submenu?.addItem(withTitle: "Quit Blood Remote", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         edit.submenu = NSMenu(title: "Edit")
         edit.submenu?.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        menu.addItem(app); menu.addItem(edit)
+        win.submenu = NSMenu(title: "Window")
+        win.submenu?.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        menu.addItem(app); menu.addItem(edit); menu.addItem(win)
         NSApp.mainMenu = menu
         let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         w.title = "Blood Remote"
         w.isReleasedWhenClosed = false
-        w.contentView = NSHostingView(rootView: MainView())
+        w.contentView = NSHostingView(rootView: MainView(m: model))
         w.setContentSize(NSSize(width: 520, height: 730))
         w.center()
-        w.makeKeyAndOrderFront(nil)
         window = w
+        status = StatusItem(model) { [weak self] in self?.show() }
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in DispatchQueue.main.async { self?.hideFromDock() } }
+        model.open()
+        // At login it stays in the background, unless something needs the user.
+        if atLogin && model.sharing { NSApp.setActivationPolicy(.accessory) } else { show() }
+    }
+
+    private func show() {
+        NSApp.setActivationPolicy(.regular)
+        window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { true }
+
+    /// Without windows, only the menu bar item is left.
+    private func hideFromDock() {
+        if model.sharing && !NSApp.windows.contains(where: { $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized) }) { NSApp.setActivationPolicy(.accessory) }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { !model.sharing }
+    func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows v: Bool) -> Bool { if !v { show() }; return true }
 }

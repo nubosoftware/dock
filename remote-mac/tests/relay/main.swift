@@ -28,11 +28,11 @@ final class Mac { let trust = try! Trust(vault: Mem()), account: Account; var do
   func share(_ p: UInt16) { var o = Host.Options(identity: trust.identity, trusted: { [trust] in trust.viewer($0)?.name }, port: p, loopbackOnly: true, advertise: false, dryRunInput: true)
     o.makeSource = { q, _ in TestSource(queue: q, width: 1920, height: 1080) }; o.makePointer = { TestPointer() }
     let h = Host(o); h.onStatus = { s in DispatchQueue.main.async { self.status = s } }; try! h.start(); host = h; wait(2) { h.listeningPort != 0 } } }
-final class Try { var route: Route?, why: String?, frames = 0, viewer: Viewer?; let c: Connector; let started = Date(); var took = 0.0
+final class Try { var route: Route?, why: String?, frames = 0, lost = 0, viewer: Viewer?; let c: Connector; let started = Date(); var took = 0.0
   init(_ m: Mac, _ h: Mac, _ direct: NWEndpoint?, always: Bool = false, account: Bool = true) {
-    c = Connector(to: Device(key: h.trust.identity.publicKey, name: "Host"), direct: direct, trust: m.trust, account: account ? m.account : nil, alwaysRelay: always); m.connector = c
+    c = Connector(to: Device(key: h.trust.identity.publicKey, name: "Host"), direct: { direct }, trust: m.trust, account: account ? m.account : nil, alwaysRelay: always); m.connector = c
     c.prepare = { [unowned self] v in viewer = v; frames = 0; v.onPicture = { [weak self] _, _ in DispatchQueue.main.async { self?.frames += 1 } } }
-    c.onConnected = { [unowned self] _, r in route = r; took = Date().timeIntervalSince(started) }; c.onEnd = { [unowned self] in why = $0 }; c.start() }
+    c.onConnected = { [unowned self] _, r in route = r; took = Date().timeIntervalSince(started) }; c.onEnd = { [unowned self] in why = $0 }; c.onLost = { [unowned self] _ in lost += 1; route = nil }; c.start() }
   func settle(_ t: Double = 8, _ n: Int = 30) -> Try { wait(t) { self.why != nil || self.frames > n }; return self }
   var text: String { "\(route?.rawValue ?? "not connected"), \(frames) frames\(why.map { ", " + $0 } ?? "")" } }
 func pace(_ t: Try) -> String { let n0 = t.frames, l0 = t.viewer!.takeLatencies().count, d0 = Date(); for _ in 0..<5 { wait(1) { false } }
@@ -62,7 +62,8 @@ wait(2) { h.status.hasPrefix("Ready") }
 
 t = Try(v, h, at(1)).settle(); ok(t.route == .relay && t.frames > 30, String(format: "direct refused, then relay after %.1f s: ", t.took) + t.text); t.c.cancel()
 t = Try(v, h, .hostPort(host: "192.0.2.1", port: 47100)).settle(); ok(t.route == .relay && t.frames > 30, String(format: "direct never answers, then relay after %.1f s: ", t.took) + t.text)
-try h.trust.removeViewer(v.trust.identity.publicKey); h.host!.dismiss(v.trust.identity.publicKey); wait(3) { t.why != nil }; ok(t.why != nil, "removing the viewer ends its relay session: \(t.text)")
+h.door.stop(); wait(4) { t.lost > 0 }; wait(12) { t.route == .relay && t.frames > 30 }; ok(t.lost == 1 && t.route == .relay && t.frames > 30, "a broken relay connection is made again: \(t.text)")
+try h.trust.removeViewer(v.trust.identity.publicKey); h.host!.dismiss(v.trust.identity.publicKey); wait(3) { t.why != nil }; ok(t.why != nil && t.why!.contains("no longer trusts"), "removing the viewer ends its relay session: \(t.text)")
 try h.trust.add(viewer: Device(key: v.trust.identity.publicKey, name: "V"))
 
 // Pairing sessions and tickets

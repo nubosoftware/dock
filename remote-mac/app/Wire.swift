@@ -87,10 +87,23 @@ final class Peer {
         return "Connection failed: \(e.localizedDescription)"
     }
 
-    func close(_ why: String) {
+    /// `bye` tells the viewer the reason first.
+    func close(_ why: String, bye: Int? = nil) {
         if closed { return }
+        var last = Data()
+        if let bye, ready, isHost {
+            var h = rd_Header(kind: UInt32(MSG_BYE), flags: 0, len: 4, id: 0, time_us: nowUs())
+            last = Data(count: 24)
+            _ = last.withUnsafeMutableBytes { rd_put_header(&h, $0.bindMemory(to: UInt8.self).baseAddress, 24) }
+            last.append(contentsOf: [UInt8(bye), 0, 0, 0])
+        }
         closed = true
-        connection.cancel()
+        let c = connection
+        if last.isEmpty { c.cancel() } else {
+            c.send(content: last, completion: .contentProcessed { _ in c.cancel() })
+            // A dead connection never takes it.
+            queue.asyncAfter(deadline: .now() + 1) { c.cancel() }
+        }
         onClose(why)
     }
 
@@ -100,7 +113,7 @@ final class Peer {
             guard let data, data.count == 24, error == nil else { return self.close("The other Mac disconnected.") }
             var h = rd_Header()
             let ok = data.withUnsafeBytes { rd_parse_header($0.bindMemory(to: UInt8.self).baseAddress, 24, self.isHost ? 1 : 0, &h) }
-            guard ok == 1 else { return self.close("The other Mac sent something invalid.") }
+            guard ok == 1 else { return self.close("The other Mac sent something invalid. Check that both have the same version of the app.") }
             if h.len == 0 { self.onMessage(h, Data()); return self.readHeader() }
             let n = Int(h.len)
             self.connection.receive(minimumIncompleteLength: n, maximumLength: n) { [weak self] body, _, _, error in

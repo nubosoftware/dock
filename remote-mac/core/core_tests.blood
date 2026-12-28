@@ -239,3 +239,32 @@ test "joining the relay starts with RDR1 and the ticket's length" {
     assert !put_join(2049, mut b)
     assert !put_join(0, mut b)
 }
+
+test "a silent connection is dead after ten seconds" {
+    let a = Alive.start(1_000)
+    assert !a.dead(1_000)
+    assert !a.dead(10_000_999)
+    assert a.dead(10_001_000)
+    a.heard(9_000_000)
+    assert !a.dead(10_001_000)
+    assert !a.dead(8_000_000)
+    assert a.dead(19_000_000)
+}
+
+test "both sides may ping, only the host says goodbye" {
+    let b: [u8; 24] = [0u8; 24]
+    let g = blank_header()
+    assert put_header(Header { kind: PING, flags: 0, len: 0, id: 0, time_us: 0 }, mut b)
+    assert parse_header(b, true, mut g) && parse_header(b, false, mut g)
+    assert put_header(Header { kind: PING, flags: 0, len: 1, id: 0, time_us: 0 }, mut b)
+    assert !parse_header(b, true, mut g) && !parse_header(b, false, mut g)
+    assert put_header(Header { kind: BYE, flags: 0, len: 4, id: 0, time_us: 0 }, mut b)
+    assert parse_header(b, false, mut g)
+    assert !parse_header(b, true, mut g)
+}
+
+test "a viewer returns only after a failed capture" {
+    assert may_return(BYE_CAPTURE)
+    assert !may_return(BYE_STOPPED) && !may_return(BYE_REPLACED) && !may_return(BYE_REMOVED) && !may_return(BYE_DISCONNECTED)
+    assert !may_return(0) && !may_return(99)
+}

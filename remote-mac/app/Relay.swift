@@ -217,7 +217,10 @@ final class RelayHost {
 /// Opens a connection to a paired Mac: directly if that works, otherwise through the relay. On the main thread.
 final class Connector {
     private let device: Device, trust: Trust, account: Account?
-    private let direct: NWEndpoint?, alwaysRelay: Bool
+    /// Asked before each try, because the address can change.
+    private let direct: () -> NWEndpoint?, alwaysRelay: Bool
+    /// Once a session has worked, a lost connection is made again until the user or the other Mac ends it.
+    private var worked = false, retry = rd_Retry(), again: DispatchWorkItem?, attempt = 0
     private var viewer: Viewer?, bridge: RelayBridge?, session: String?
     private var directWhy: String?, over = false
     private(set) var route: Route?
@@ -225,17 +228,22 @@ final class Connector {
     var prepare: (Viewer) -> Void = { _ in }
     var onStatus: (String) -> Void = { _ in }
     var onConnected: (Viewer, Route) -> Void = { _, _ in }
+    /// The connection was lost and is being made again.
+    var onLost: (String) -> Void = { _ in }
     /// Called once, also when it never connected.
     var onEnd: (String) -> Void = { _ in }
     /// Long enough for bad Wi-Fi, short enough to wait for when the other Mac is elsewhere.
     static let directSeconds = 3.0
 
-    init(to d: Device, direct: NWEndpoint?, trust: Trust, account: Account?, alwaysRelay: Bool) {
+    init(to d: Device, direct: @escaping () -> NWEndpoint?, trust: Trust, account: Account?, alwaysRelay: Bool) {
         device = d; self.direct = direct; self.trust = trust; self.account = account; self.alwaysRelay = alwaysRelay
+        rd_retry_start(&retry)
     }
 
     func start() {
-        guard !alwaysRelay, let direct else { return askForRelay() }
+        if over { return }
+        attempt += 1
+        guard !alwaysRelay, let direct = direct() else { return askForRelay() }
         onStatus("Connecting to \(device.name)…")
         let v = view(direct, .direct)
         guard account?.state == .online else { return }
@@ -259,9 +267,28 @@ final class Connector {
     private func end(_ why: String) {
         if over { return }
         over = true
-        viewer?.close(); viewer = nil
-        bridge?.cancel(); bridge = nil
+        again?.cancel()
+        letGo()
         onEnd(why)
+    }
+
+    private func letGo() {
+        let v = viewer, b = bridge
+        viewer = nil; bridge = nil; session = nil; route = nil; directWhy = nil
+        v?.close(); b?.cancel()
+    }
+
+    /// Ends, or tries again if there was a session before.
+    private func failed(_ why: String, final: Bool) {
+        if over { return }
+        guard worked, !final else { return end(why) }
+        letGo()
+        onLost(why)
+        // Never more than ten seconds, because somebody is waiting in front of the window.
+        let ms = min(10_000, Int(rd_retry_closed(&retry, 0, nowUs(), UInt32.random(in: 0...UInt32.max))))
+        let w = DispatchWorkItem { [weak self] in self?.start() }
+        again?.cancel(); again = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: w)
     }
 
     @discardableResult private func view(_ e: NWEndpoint, _ r: Route) -> Viewer {
@@ -271,6 +298,8 @@ final class Connector {
         v.onConnected = { [weak self] in DispatchQueue.main.async {
             guard let self, self.viewer === v, !self.over else { return }
             self.route = r
+            self.worked = true
+            rd_retry_ready(&self.retry, nowUs())
             self.onConnected(v, r)
         } }
         v.onClosed = { [weak self] why in DispatchQueue.main.async {
@@ -279,22 +308,23 @@ final class Connector {
                 self.directWhy = why
                 self.viewer = nil
                 self.askForRelay()
-            } else { self.end(why) }
+            } else { self.failed(why, final: !v.mayReturn) }
         } }
         v.connect(to: e, identity: trust.identity, hostKey: device.key)
         return v
     }
 
     private func relayFailed(_ code: String) {
-        end(directWhy == nil ? relayReason(code) : "No direct connection, and the relay failed: \(relayReason(code))")
+        failed(directWhy == nil ? relayReason(code) : "No direct connection, and the relay failed: \(relayReason(code))", final: code == "not_trusted" || code == "not_found")
     }
 
     private func askForRelay() {
         if over { return }
         guard let account, account.state == .online else { return relayFailed("no_server") }
         onStatus("Connecting to \(device.name) through the relay…")
+        let mine = attempt
         account.call("connect", ["host": device.id, "purpose": "control"]) { [weak self] r in
-            guard let self, !self.over else { return }
+            guard let self, !self.over, self.attempt == mine else { return }
             switch r {
             case .failure(let e): self.relayFailed(e.code)
             case .success(let m):
@@ -304,7 +334,7 @@ final class Connector {
                 let b = RelayBridge(relay)
                 self.bridge = b
                 b.onEnd = { [weak self] why in DispatchQueue.main.async { if let self, let why, self.bridge === b { self.relayFailed(why) } } }
-                b.join { [weak self] local in DispatchQueue.main.async { if let self, !self.over { self.view(local, .relay) } } }
+                b.join { [weak self] local in DispatchQueue.main.async { if let self, !self.over, self.bridge === b { self.view(local, .relay) } } }
             }
         }
     }

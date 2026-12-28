@@ -74,3 +74,15 @@ pub fn retry_closed(mut r: rd.Retry, code: u32, now_us: u64, random: u32) -> u32
 
 @export("rd_put_join")
 pub fn put_join(ticket_len: u64, mut out: [u8]) -> u32 { flag(rd.put_join(ticket_len, mut out)) }
+
+@export("rd_may_return")
+pub fn may_return(reason: u32) -> u32 { flag(rd.may_return(reason)) }
+
+@export("rd_alive_start")
+pub fn alive_start(mut a: rd.Alive, now_us: u64) { a = rd.Alive.start(now_us) }
+
+@export("rd_alive_heard")
+pub fn alive_heard(mut a: rd.Alive, now_us: u64) { a.heard(now_us) }
+
+@export("rd_alive_dead")
+pub fn alive_dead(a: rd.Alive, now_us: u64) -> u32 { flag(a.dead(now_us)) }

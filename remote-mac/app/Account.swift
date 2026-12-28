@@ -139,7 +139,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     private var retry = rd_Retry(), again: DispatchWorkItem?, alive: Timer?, answered = true
     private var next = 0, calls: [Int: (Result<[String: Any], Refusal>) -> Void] = [:]
     private var listing = false, listAgain = false
-    private var network: NWPathMonitor?, hadNetwork = true
+    private var network: NWPathMonitor?, hadNetwork = true, path: [String]?
 
     init(origin: String, trust: Trust) {
         self.origin = origin; self.trust = trust
@@ -286,14 +286,19 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(ms)), execute: w)
     }
 
-    /// Connects at once when the network comes back.
+    /// The connection may be dead without notice, such as after sleep or a change of network.
+    func refresh() { if [.online, .waiting, .connecting].contains(state) { connect() } }
+
+    /// Connects at once when the network comes back or is another one.
     private func watchNetwork() {
         if network != nil { return }
         let n = NWPathMonitor()
         n.pathUpdateHandler = { [weak self] p in
             guard let self else { return }
             let has = p.status == .satisfied
-            if has && !self.hadNetwork && self.state == .waiting { self.connect() }
+            let now = has ? p.availableInterfaces.prefix(1).map(\.name) + p.gateways.map { "\($0)" } : []
+            if has && self.path != now && (self.path != nil || !self.hadNetwork) { self.refresh() }
+            if has { self.path = now }
             self.hadNetwork = has
         }
         n.start(queue: .main)

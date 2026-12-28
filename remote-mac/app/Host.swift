@@ -239,6 +239,9 @@ final class Host {
     private var door: Door?
     private(set) var port: UInt16 = 0
     var onOpen: (UInt16) -> Void = { _ in }
+    /// Who is connected, or nil.
+    var onViewer: (String?) -> Void = { _ in }
+    private var alive = rd_Alive(), beat: DispatchSourceTimer?
     private var peer: Peer?, peerKey: Data?
     /// Local ports that lead to the relay.
     private var relayPorts: Set<UInt16> = []
@@ -272,7 +275,8 @@ final class Host {
         d.onPeer = { [weak self] p in
             // Checked again, because the Mac may have been removed during the handshake.
             guard let self, let key = provenKey(p.connection), let name = trusted(key) else { return p.close("") }
-            self.peer?.close("")
+            // The same Mac coming back needs no goodbye.
+            self.peer?.close("", bye: self.peerKey == key ? nil : Int(BYE_REPLACED))
             self.begin(p, key: key, name: name)
         }
         door = d
@@ -282,7 +286,7 @@ final class Host {
     func stop() {
         queue.sync {
             door?.close(); door = nil
-            peer?.close("")
+            peer?.close("", bye: Int(BYE_STOPPED))
         }
     }
 
@@ -293,7 +297,9 @@ final class Host {
     func relayEnded(_ from: UInt16) { queue.async { self.relayPorts.remove(from) } }
 
     /// Ends the session of a Mac that is no longer trusted.
-    func dismiss(_ key: Data) { queue.async { if self.peerKey == key { self.peer?.close("") } } }
+    func dismiss(_ key: Data) { queue.async { if self.peerKey == key { self.peer?.close("", bye: Int(BYE_REMOVED)) } } }
+    /// Asked for on this Mac.
+    func disconnect() { queue.async { self.peer?.close("", bye: Int(BYE_DISCONNECTED)) } }
 
     private func begin(_ p: Peer, key: Data, name: String) {
         generation += 1
@@ -303,11 +309,13 @@ final class Host {
         rd_pacer_start(options.bitrate, &pacer)
         p.onMessage = { [weak self] h, body in self?.handle(h, body) }
         p.onClose = { [weak self, weak p] _ in if let self, let p, self.peer === p { self.end() } }
+        onViewer(name)
+        startBeat()
         pointer = options.makePointer()
         startPointer()
         let s = options.makeSource(queue, pointer == nil)
         s.onFrame = { [weak self] b, t in self?.offer(b, t) }
-        s.onStop = { [weak self] why in self?.onStatus(why); self?.peer?.close(why) }
+        s.onStop = { [weak self] why in self?.onStatus(why); self?.peer?.close(why, bye: Int(BYE_CAPTURE)) }
         source = s
         s.start()
         var route = Route.direct
@@ -318,12 +326,28 @@ final class Host {
     private func end() {
         generation += 1
         peer = nil; peerKey = nil
+        beat?.cancel(); beat = nil
+        onViewer(nil)
         source?.stop(); source = nil
         pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
         encoder.stop()
         waiting = nil; latest = nil
         input.releaseAll()
         if door != nil { onStatus("Ready. Nobody is connected.") }
+    }
+
+    private func startBeat() {
+        rd_alive_start(&alive, nowUs())
+        beat?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(200))
+        t.setEventHandler { [weak self] in
+            guard let self, let peer = self.peer else { return }
+            if rd_alive_dead(&self.alive, nowUs()) == 1 { return peer.close("") }
+            peer.send(kind: MSG_PING)
+        }
+        t.resume()
+        beat = t
     }
 
     private func startPointer() {
@@ -361,6 +385,7 @@ final class Host {
     }
 
     private func handle(_ h: rd_Header, _ body: Data) {
+        rd_alive_heard(&alive, nowUs())
         switch Int(h.kind) {
         case Int(MSG_ACK):
             let old = pacer.bitrate, now = nowUs()

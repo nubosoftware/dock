@@ -19,6 +19,9 @@ final class Viewer {
     private(set) var latencies: [UInt32] = []
 
     private var heard = false
+    private var alive = rd_Alive(), beat: DispatchSourceTimer?
+    /// False when the host ended the session on purpose.
+    private(set) var mayReturn = true
 
     /// Connects only if the other side proves `hostKey`.
     func connect(to endpoint: NWEndpoint, identity: Identity, hostKey: Data) {
@@ -28,17 +31,44 @@ final class Viewer {
             // In TLS 1.3 this side is ready before the host has decided. The host's first message shows that it agreed.
             p.onMessage = { [weak self] h, b in
                 guard let self else { return }
+                rd_alive_heard(&self.alive, nowUs())
+                if Int(h.kind) == Int(MSG_BYE) { return self.goodbye(b) }
                 if !self.heard { self.heard = true; self.onConnected() }
                 self.handle(h, b)
             }
             p.onClose = { [weak self] why in
                 guard let self else { return }
+                self.beat?.cancel(); self.beat = nil
                 if let d = self.decoder { VTDecompressionSessionInvalidate(d) }
                 self.decoder = nil
                 self.peer = nil
                 self.onClosed(self.heard || why != "The other Mac disconnected." ? why : "The other Mac refused. It may no longer trust this one. Pair again if you expected this.")
             }
             p.start()
+            rd_alive_start(&alive, nowUs())
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(200))
+            t.setEventHandler { [weak self] in
+                guard let self, let peer = self.peer else { return }
+                if rd_alive_dead(&self.alive, nowUs()) == 1 { return peer.close("The other Mac stopped answering.") }
+                peer.send(kind: MSG_PING)
+            }
+            t.resume()
+            beat = t
+        }
+    }
+
+    private func goodbye(_ body: Data) {
+        let reason = UInt32(body.first ?? 0)
+        mayReturn = rd_may_return(reason) == 1
+        heard = true
+        switch Int(reason) {
+        case Int(BYE_STOPPED): peer?.close("Sharing was turned off on the other Mac.")
+        case Int(BYE_REPLACED): peer?.close("Another Mac connected and took over.")
+        case Int(BYE_REMOVED): peer?.close("The other Mac no longer trusts this one.")
+        case Int(BYE_DISCONNECTED): peer?.close("Someone at the other Mac ended the session.")
+        case Int(BYE_CAPTURE): peer?.close("The other Mac cannot show its screen now.")
+        default: peer?.close("The other Mac ended the session.")
         }
     }
 
@@ -270,6 +300,15 @@ final class RemoteView: NSView {
             place = (UInt32(max(0, min(1, (p.x - r.minX) / r.width)) * 65535), UInt32(max(0, min(1, (r.maxY - p.y) / r.height)) * 65535))
         }
         viewer.send(rd_Input(kind: UInt32(kind), x: place.0, y: place.1, code: UInt32(code), mods: UInt32(truncatingIfNeeded: e.modifierFlags.rawValue) & 0x00ff_0000, clicks: UInt32(max(0, min(3, clicks))), dx: dx, dy: dy))
+    }
+    /// Keeps the last picture, dimmed, while the connection is made again.
+    func lost() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        video.opacity = 0.35
+        drawn.isHidden = true
+        CATransaction.commit()
+        note.stringValue = "Connection lost. Reconnecting…"
+        note.isHidden = false
     }
     func releaseAll() { viewer.releaseAll(x: place.0, y: place.1) }
 

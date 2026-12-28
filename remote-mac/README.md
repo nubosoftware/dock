@@ -6,7 +6,7 @@ One app that shares a Mac's screen or controls another Mac. Apple silicon, macOS
 |---|---|
 | `core/` | Blood: message format and checks, input validation, frame pacing, bit rate, held keys, pointer tracking. Has no macOS code, so that a Windows app can use it too. |
 | `app/` | Swift: screen capture, video hardware, device key, pairing, connection, input playback, window. |
-| `tests/` | Checks of pairing, trust, sign-in, the control channel and the relay over 127.0.0.1, with throwaway keys. |
+| `tests/` | Checks of pairing, trust, lost connections, sign-in, the control channel and the relay over 127.0.0.1, with throwaway keys. |
 
 ## Build and test
 
@@ -35,11 +35,14 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Ports: 47100 for sharing and 47101 for pairing, or another one if taken. If sharing was on when the app closed, it starts again with the app.
 - The pointer is not in the video. While the viewer controls, its own pointer takes the remote shape, so it moves without delay. When someone moves the pointer on the shared Mac, the viewer draws it there.
 - The pointer's shape comes from `NSCursor.currentSystem`. Apple says a future macOS will return nil; the pointer then goes back into the video.
+- Unattended access opens the app at login (`SMAppService`), holds a power assertion while sharing on power, and keeps running from the menu bar when the window is closed. The display is woken and kept on during a session.
+- Both sides ping every 2 seconds and give up after 10 seconds of silence. The viewer then connects again by itself, first directly and then through the relay, until its window is closed. A host that ends a session on purpose says why, and the viewer does not come back.
 - One viewer at a time. A new viewer with the code takes over.
 
 ## Limits
 
 - Prototype: no outside security review. The keys and trusted Macs are one item in the login keychain. Other programs of the same user cannot read it but can overwrite it, and so replace this Mac's key and trusted list. Closing that gap needs an Apple Developer ID.
-- Main display only. No sound, clipboard, file transfer or reconnecting by itself.
+- Main display only. No sound, clipboard or file transfer.
+- After a restart nothing is reachable until somebody logs in there, and with FileVault also unlocks the disk. The lock screen has not been tried. If the app crashes, it starts again only at the next login.
 - Network.framework has no public option to be the TLS server on an outgoing connection, which is why the relay needs the local bridge. Pairing works only when the Macs reach each other directly.
 - `build.sh` signs with the self-signed certificate "Blood Remote Dev" from the login keychain (or `SIGN_CERT`), so that permissions outlast a new build. Without it, macOS asks again after each build. The app is not notarized, so macOS blocks it on another Mac until it is allowed there.

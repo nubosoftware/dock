@@ -202,3 +202,16 @@ pub fn Retry.closed(mut r: Retry, code: u32, now_us: u64, random: u32) -> u32 {
     let longest = std.num.min(1000u32 << r.failures, 60_000)
     1000 + random % (longest - 1000 + 1)
 }
+
+/// Notices a connection that died without closing, such as after sleep or a change of network.
+@repr(C) @derive(Copy)
+pub struct Alive {
+    pub heard_us: u64
+}
+
+/// Five missed pings. Bad Wi-Fi can pause for half a second, and a large picture takes a while on a slow link.
+priv const SILENCE_US: u64 = 10_000_000
+
+pub fn Alive.start(now_us: u64) -> Alive { Alive { heard_us: now_us } }
+pub fn Alive.heard(mut a: Alive, now_us: u64) { a.heard_us = now_us }
+pub fn Alive.dead(a: Alive, now_us: u64) -> bool { now_us > a.heard_us && now_us - a.heard_us >= SILENCE_US }

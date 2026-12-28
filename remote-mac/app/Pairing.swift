@@ -37,7 +37,11 @@ final class Door {
                 self.port = 0
                 l.cancel()
                 do { try self.open() } catch { self.onFail(error.localizedDescription) }
-            case .failed(let e): self.onFail(e.localizedDescription)
+            case .failed(let e):
+                self.onFail(e.localizedDescription)
+                // Such as after the network services restarted.
+                l.cancel()
+                self.queue.asyncAfter(deadline: .now() + 5) { if self.listener === l { try? self.open() } }
             default: break
             }
         }
