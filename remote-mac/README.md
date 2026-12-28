@@ -34,7 +34,7 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Prototype: no outside security review. TLS-PSK here has no forward secrecy, so someone who records the traffic and later gets the code can read it.
 - Main display only. No sound, clipboard, file transfer or reconnecting by itself.
 - Both Macs must reach each other directly. A relay needs the host to connect outwards, which is not written.
-- The app is signed only locally, so macOS can ask for its permissions again after each build.
+- `build.sh` signs with the self-signed certificate "Blood Remote Dev" from the login keychain (or `SIGN_CERT`), so that permissions outlast a new build. Without it, macOS asks again after each build. The app is not notarized, so macOS blocks it on another Mac until it is allowed there.
 
 ## Planned backend
 

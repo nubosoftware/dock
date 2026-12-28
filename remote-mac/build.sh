@@ -24,5 +24,10 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>NSBonjourServices</key><array><string>_bloodremote._tcp</string></array>
 </dict></plist>
 P
-codesign --force --sign - "$APP"
+# macOS ties Screen Recording and Accessibility permission to the signature. With the same certificate each
+# time they outlast a new build. Without it the app is signed for this build only, and they must be given again.
+CERT=${SIGN_CERT:-Blood Remote Dev}
+ID=$(security find-identity -p codesigning | awk -v n="\"$CERT\"" 'index($0, n) { print $2; exit }')
+[ -n "$ID" ] || echo "warning: no certificate \"$CERT\"; permissions will have to be given again after this build"
+codesign --force --timestamp=none --sign "${ID:--}" "$APP"
 echo "built $APP"
