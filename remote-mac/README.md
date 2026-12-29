@@ -1,4 +1,4 @@
-# Blood Remote: Mac-to-Mac prototype
+# Nubo Dock: Mac-to-Mac prototype
 
 One app that shares a Mac's screen or controls another Mac. Apple silicon, macOS 15 or newer.
 
@@ -10,17 +10,17 @@ One app that shares a Mac's screen or controls another Mac. Apple silicon, macOS
 
 ## Build and test
 
-    ./build.sh                                  # makes build/Blood Remote.app
+    ./build.sh                                  # makes build/Nubo Dock.app
     SERVER=https://remote.example.com ./build.sh  # the same, and nobody has to type the server
     (cd core && ~/.blood/bin/blood test)
     ./test.sh                                   # after a build; about a minute
 
-The account and relay tests, and a part of the access tests, start the backend's dev server from `../../blood-backend/backend`, or from `BACKEND`.
+The account and relay tests, and a part of the access tests, start the backend's dev server from `../backend`, or from `BACKEND`.
 
 Measure over 127.0.0.1 with a test picture. Input is counted, not played:
 
     export RD_CODE=ABCDEFGHJKLMNPQRSTUV
-    A="build/Blood Remote.app/Contents/MacOS/BloodRemote"
+    A="build/Nubo Dock.app/Contents/MacOS/NuboDock"
     "$A" measure-host 47102 1920 1080 8 & sleep 1; "$A" measure-view 47102 10; wait
 
 End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks the standard encoder.
@@ -48,4 +48,9 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Main display only. No sound. Copy and paste leaves out text and pictures over 8 MB, and more than 20,000 files at once. Files lose Finder tags and other extended attributes.
 - After a restart nothing is reachable until somebody logs in there, and with FileVault also unlocks the disk. The lock screen has not been tried. If the app crashes, it starts again only at the next login.
 - Network.framework has no public option to be the TLS server on an outgoing connection, which is why the relay needs the local bridge.
-- `build.sh` signs with the self-signed certificate "Blood Remote Dev" from the login keychain (or `SIGN_CERT`), so that permissions outlast a new build. Without it, macOS asks again after each build. The app is not notarized, so macOS blocks it on another Mac until it is allowed there.
+- `build.sh` signs with Nubo's "Developer ID Application" certificate from the login keychain (or `SIGN_CERT`), so that permissions outlast a new build. Without it, macOS asks again after each build. A plain build is not notarized, so macOS blocks it on another Mac ("Apple could not verify…"). To notarize, save credentials once, then build with `NOTARY_PROFILE`:
+
+      xcrun notarytool store-credentials nubo-notary --apple-id YOU@nubosoftware.com --team-id 5YDLEJ7LB4
+      NOTARY_PROFILE=nubo-notary SERVER=https://remote.example.com ./build.sh   # also makes build/Nubo Dock.zip
+
+  The password it asks for is an app-specific password from account.apple.com (Sign-In and Security). An App Store Connect API key works too (`--key`, `--key-id`, `--issuer`).

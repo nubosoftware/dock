@@ -58,7 +58,7 @@ struct RelaySeat {
 
 /// Joins the relay and copies bytes between it and a connection on this Mac. Runs on its own queue.
 final class RelayBridge {
-    private let queue = DispatchQueue(label: "blood.remote.relay", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "com.nubosoftware.dock.relay", qos: .userInteractive)
     private let ticket: Data, remote: NWConnection
     private var local: NWConnection?, listener: NWListener?
     private var joined = false, over = false, finished = 0

@@ -94,7 +94,7 @@ final class CodeCatcher {
     private func answer(_ c: NWConnection, _ line: String) {
         let parts = line.split(separator: " ")
         func reply(_ status: String, _ text: String) {
-            let html = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Blood Remote</title><body style=\"font:17px -apple-system;margin:20vh auto;max-width:26em;padding:0 1em\"><p>\(text)"
+            let html = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Nubo Dock</title><body style=\"font:17px -apple-system;margin:20vh auto;max-width:26em;padding:0 1em\"><p>\(text)"
             let head = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
             c.send(content: Data((head + html).utf8), contentContext: .finalMessage, completion: .contentProcessed { _ in })
         }

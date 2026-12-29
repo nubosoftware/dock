@@ -4,7 +4,7 @@ import CoreMedia
 import Foundation
 import Network
 
-let serviceType = "_bloodremote._tcp"
+let serviceType = "_nubodock._tcp"
 
 func nowUs() -> UInt64 {
     UInt64(CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()), timescale: 1_000_000, method: .default).value)

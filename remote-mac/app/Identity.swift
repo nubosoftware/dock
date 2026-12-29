@@ -59,7 +59,7 @@ final class Identity {
             return Data([tag] + (n < 128 ? [UInt8(n)] : n < 256 ? [0x81, UInt8(n)] : [0x82, UInt8(n >> 8), UInt8(n & 255)])) + body
         }
         let algorithm = der(0x30, Data([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]))
-        let name = der(0x30, der(0x31, der(0x30, Data([0x06, 0x03, 0x55, 0x04, 0x03]), der(0x0c, Data("Blood Remote".utf8)))))
+        let name = der(0x30, der(0x31, der(0x30, Data([0x06, 0x03, 0x55, 0x04, 0x03]), der(0x0c, Data("Nubo Dock".utf8)))))
         let validity = der(0x30, der(0x17, Data("260101000000Z".utf8)), der(0x18, Data("99991231235959Z".utf8)))
         let body = der(0x30, der(0xa0, der(0x02, Data([2]))), der(0x02, Data([1])), algorithm, name, validity, name, spkiPrefix + point)
         var e: Unmanaged<CFError>?
@@ -105,7 +105,7 @@ protocol Vault { func load() throws -> Data?; func save(_ d: Data) throws }
 /// key, so every other Mac refuses it, but the program could then list a viewer of its own. Preventing this needs
 /// the data protection keychain, which needs an Apple Developer ID.
 struct KeychainVault: Vault {
-    private let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "local.blood-remote", kSecAttrAccount: "device"]
+    private let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "com.nubosoftware.dock", kSecAttrAccount: "device"]
     private func text(_ r: OSStatus) -> String { SecCopyErrorMessageString(r, nil) as String? ?? "error \(r)" }
     func load() throws -> Data? {
         var out: CFTypeRef?
@@ -117,7 +117,7 @@ struct KeychainVault: Vault {
     }
     func save(_ d: Data) throws {
         var r = SecItemUpdate(item as CFDictionary, [kSecValueData: d] as CFDictionary)
-        if r == errSecItemNotFound { r = SecItemAdd(item.merging([kSecValueData: d, kSecAttrLabel: "Blood Remote device key"]) { $1 } as CFDictionary, nil) }
+        if r == errSecItemNotFound { r = SecItemAdd(item.merging([kSecValueData: d, kSecAttrLabel: "Nubo Dock device key"]) { $1 } as CFDictionary, nil) }
         guard r == errSecSuccess else { throw Failure("The keychain did not save: \(text(r))") }
     }
 }
@@ -238,7 +238,7 @@ func trustedParameters(_ identity: Identity, allowed: @escaping (Data) -> Bool) 
     sec_protocol_options_set_verify_block(o, { _, trust, done in
         let chain = SecTrustCopyCertificateChain(sec_trust_copy_ref(trust).takeRetainedValue()) as? [SecCertificate]
         done(chain?.first.flatMap(leafKey).map(allowed) ?? false)
-    }, DispatchQueue(label: "blood.remote.verify", qos: .userInitiated))
+    }, DispatchQueue(label: "com.nubosoftware.dock.verify", qos: .userInitiated))
     return parameters(tls)
 }
 

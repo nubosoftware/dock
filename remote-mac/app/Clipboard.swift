@@ -6,7 +6,7 @@ final class Clipboard {
     private let board: NSPasteboard, queue: DispatchQueue
     private let send: (_ kind: Int, _ flags: UInt32, _ id: UInt32, _ body: Data) -> Void
     /// macOS can stop here to ask the user, so reading must not hold up pictures and input.
-    private let reader = DispatchQueue(label: "blood.remote.clipboard", qos: .userInitiated)
+    private let reader = DispatchQueue(label: "com.nubosoftware.dock.clipboard", qos: .userInitiated)
     /// The last change of the clipboard that was looked at.
     private(set) var seen = 0
     private var reading = false, last: SHA256.Digest?
@@ -196,7 +196,7 @@ final class Clipboard {
 /// Why macOS may not let this app read what was copied, or nil.
 func clipboardProblem() -> String? {
     if #available(macOS 15.4, *), [.ask, .alwaysDeny].contains(NSPasteboard.general.accessBehavior) {
-        return "To copy from this Mac without being asked, allow Blood Remote under Privacy & Security > Paste from Other Apps."
+        return "To copy from this Mac without being asked, allow Nubo Dock under Privacy & Security > Paste from Other Apps."
     }
     return nil
 }

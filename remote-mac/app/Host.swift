@@ -237,7 +237,7 @@ final class Host {
         var makeSource: (DispatchQueue, Bool) -> FrameSource = { ScreenSource(queue: $0, showsPointer: $1) }
         var makePointer: () -> PointerSource? = { SystemPointer() }
     }
-    let queue = DispatchQueue(label: "blood.remote.host", qos: .userInteractive)
+    let queue = DispatchQueue(label: "com.nubosoftware.dock.host", qos: .userInteractive)
     var onStatus: (String) -> Void = { _ in }
     private let options: Options
     private var door: Door?

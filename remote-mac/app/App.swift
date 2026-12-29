@@ -35,7 +35,7 @@ final class Model: ObservableObject {
     @Published var removing: Access.Row?
     /// `build.sh` can set the first one.
     @Published var server = UserDefaults.standard.string(forKey: "server") ?? builtInServer
-    static let builtInServer = Bundle.main.object(forInfoDictionaryKey: "BloodRemoteServer") as? String ?? ""
+    static let builtInServer = Bundle.main.object(forInfoDictionaryKey: "NuboDockServer") as? String ?? ""
     @Published var accountState = Account.State.signedOut
     @Published var accountStatus = ""
     @Published private var accessProblem = ""
@@ -70,7 +70,7 @@ final class Model: ObservableObject {
         browse(serviceType) { [weak self] in self?.nearby = $0 }
         if UserDefaults.standard.bool(forKey: "signedIn"), let a = makeAccount() { a.connect() }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.account?.refresh() }
-        if unattended && !LoginItem.on { unattendedStatus = LoginItem.waits ? "Allow Blood Remote under General > Login Items & Extensions." : "It no longer opens at login. Turn this off and on again." }
+        if unattended && !LoginItem.on { unattendedStatus = LoginItem.waits ? "Allow Nubo Dock under General > Login Items & Extensions." : "It no longer opens at login. Turn this off and on again." }
     }
 
     private func use(_ t: Trust) {
@@ -262,7 +262,7 @@ final class Model: ObservableObject {
             try LoginItem.set(on)
             unattended = on
             UserDefaults.standard.set(on, forKey: "unattended")
-            unattendedStatus = on && LoginItem.waits ? "Allow Blood Remote under General > Login Items & Extensions." : ""
+            unattendedStatus = on && LoginItem.waits ? "Allow Nubo Dock under General > Login Items & Extensions." : ""
         } catch { unattendedStatus = "macOS did not change it: \(error.localizedDescription)" }
         awake.stayAwake(unattended && sharing)
     }
@@ -372,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let atLogin = LoginItem.launchedNow
         let menu = NSMenu(), app = NSMenuItem(), edit = NSMenuItem(), win = NSMenuItem()
         app.submenu = NSMenu()
-        app.submenu?.addItem(withTitle: "Quit Blood Remote", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.submenu?.addItem(withTitle: "Quit Nubo Dock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         edit.submenu = NSMenu(title: "Edit")
         edit.submenu?.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
@@ -381,7 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(app); menu.addItem(edit); menu.addItem(win)
         NSApp.mainMenu = menu
         let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        w.title = "Blood Remote"
+        w.title = "Nubo Dock"
         w.isReleasedWhenClosed = false
         // The window is as high as what it shows.
         let content = NSHostingController(rootView: MainView(m: model))

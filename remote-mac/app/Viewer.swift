@@ -5,7 +5,7 @@ import Network
 import VideoToolbox
 
 final class Viewer {
-    let queue = DispatchQueue(label: "blood.remote.viewer", qos: .userInteractive)
+    let queue = DispatchQueue(label: "com.nubosoftware.dock.viewer", qos: .userInteractive)
     var onPicture: (CVPixelBuffer, UInt64) -> Void = { _, _ in }
     var onPointer: (rd_Pointer, UInt64) -> Void = { _, _ in }
     var onShape: (CGImage, rd_Shape) -> Void = { _, _ in }

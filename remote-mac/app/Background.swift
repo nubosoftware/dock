@@ -32,14 +32,14 @@ final class Awake {
 
     /// Only while on power: macOS ignores this kind on battery.
     func stayAwake(_ on: Bool) {
-        if on { if system == nil { system = hold(kIOPMAssertionTypePreventSystemSleep, "Sharing this Mac with Blood Remote") } } else { drop(&system) }
+        if on { if system == nil { system = hold(kIOPMAssertionTypePreventSystemSleep, "Sharing this Mac with Nubo Dock") } } else { drop(&system) }
     }
     /// A dark display gives no picture, so it is on during a session.
     func session(_ on: Bool) {
         if on {
             var id = IOPMAssertionID(0)
-            IOPMAssertionDeclareUserActivity("Blood Remote session" as CFString, kIOPMUserActiveRemote, &id)
-            if display == nil { display = hold(kIOPMAssertionTypePreventUserIdleDisplaySleep, "Blood Remote session") }
+            IOPMAssertionDeclareUserActivity("Nubo Dock session" as CFString, kIOPMUserActiveRemote, &id)
+            if display == nil { display = hold(kIOPMAssertionTypePreventUserIdleDisplaySleep, "Nubo Dock session") }
         } else { drop(&display) }
     }
 }
@@ -70,7 +70,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
         let who = model.connectedViewer, text = who.map { "\($0) is connected" } ?? "Sharing, nobody is connected"
         let asks = model.rows.contains(where: \.asksMe)
         item?.button?.image = NSImage(systemSymbolName: asks ? "questionmark.square" : who == nil ? "rectangle.on.rectangle" : "rectangle.inset.filled.on.rectangle", accessibilityDescription: text)
-        item?.button?.toolTip = "Blood Remote: \(text)"
+        item?.button?.toolTip = "Nubo Dock: \(text)"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -80,7 +80,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
         for r in model.rows where r.asksMe { add("\(r.name) asks to control this Mac…", #selector(open)) }
         if model.connectedViewer != nil { add("Disconnect", #selector(disconnect)) }
         menu.addItem(.separator())
-        add("Open Blood Remote", #selector(open))
+        add("Open Nubo Dock", #selector(open))
         add("Quit", #selector(quit))
     }
     @objc private func disconnect() { model.disconnectViewer() }

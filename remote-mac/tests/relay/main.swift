@@ -20,7 +20,7 @@ server.standardOutput = out; out.fileHandleForReading.readabilityHandler = { h i
 try server.run(); wait(10) { log.contains("relay 127.0.0.1") }
 if !log.contains("relay 127.0.0.1") { print("FAIL the dev server did not start"); server.terminate(); exit(1) }
 
-let hb = NSPasteboard(name: .init("local.blood-remote.test.rh.\(getpid())")), vb = NSPasteboard(name: .init("local.blood-remote.test.rv.\(getpid())")); hb.clearContents(); vb.clearContents()
+let hb = NSPasteboard(name: .init("com.nubosoftware.dock.test.rh.\(getpid())")), vb = NSPasteboard(name: .init("com.nubosoftware.dock.test.rv.\(getpid())")); hb.clearContents(); vb.clearContents()
 let files = FileManager.default.temporaryDirectory.appendingPathComponent("blood-relay-\(getpid())"); try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true); FileFetch.folder = files.appendingPathComponent("received")
 final class Mac { let trust = try! Trust(vault: Mem()), account: Account; var door: RelayHost, host: Host?, status = "", ends: ((String) -> Void)?; var connector: Connector?, pushes: [[String: Any]] = []
   init() { account = Account(origin: origin, trust: trust); door = RelayHost(trust: trust); door.host = { [unowned self] in host }

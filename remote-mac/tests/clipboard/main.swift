@@ -8,7 +8,7 @@ func ok(_ b: Bool, _ s: String) { if !b { bad += 1 }; print(b ? "ok  " : "FAIL",
 final class Mem: Vault { var d: Data?; func load() throws -> Data? { d }; func save(_ x: Data) throws { d = x } }
 func wait(_ t: Double, _ f: () -> Bool) { let e = Date().addingTimeInterval(t > 1 ? t * 4 : t); while !f() && Date() < e { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) } }
 func pause(_ s: Double) { let e = Date().addingTimeInterval(s); while Date() < e { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } }
-let hb = NSPasteboard(name: .init("local.blood-remote.test.host.\(getpid())")), vb = NSPasteboard(name: .init("local.blood-remote.test.viewer.\(getpid())"))
+let hb = NSPasteboard(name: .init("com.nubosoftware.dock.test.host.\(getpid())")), vb = NSPasteboard(name: .init("com.nubosoftware.dock.test.viewer.\(getpid())"))
 func put(_ b: NSPasteboard, _ items: [(NSPasteboard.PasteboardType, Data)]) { b.clearContents(); for (t, d) in items { b.setData(d, forType: t) } }
 func text(_ b: NSPasteboard, _ s: String) { put(b, [(.string, Data(s.utf8))]) }
 func has(_ b: NSPasteboard) -> String { b.string(forType: .string) ?? "nothing" }

@@ -22,7 +22,7 @@ struct MainView: View {
             if !m.rows.isEmpty {
                 if m.rows.count > Self.most { ScrollView { list }.frame(height: Self.rowHeight * Double(Self.most)) } else { list }
             } else if !m.signedOut && m.accountState == .online {
-                box { Text("No other Macs yet. Open Blood Remote on your other Mac and sign in with the same account.").foregroundStyle(.secondary) }
+                box { Text("No other Macs yet. Open Nubo Dock on your other Mac and sign in with the same account.").foregroundStyle(.secondary) }
             }
             if let p = m.fileProgress { HStack { Text(p).monospacedDigit(); Spacer(); Button("Stop") { m.stopFiles() } } }
             ForEach(m.notes, id: \.self) { Text($0).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }

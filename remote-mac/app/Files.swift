@@ -64,7 +64,7 @@ final class FileSource {
     private struct Offer { let id: UInt32, list: FileList, places: [String]; var sent: UInt64 = 0, last: UInt64 = 0 }
     private let queue: DispatchQueue, send: (UInt32, Data) -> Void
     /// The disk can be slow, and macOS can stop here to ask the user.
-    private let disk = DispatchQueue(label: "blood.remote.files.read", qos: .userInitiated)
+    private let disk = DispatchQueue(label: "com.nubosoftware.dock.files.read", qos: .userInitiated)
     private var offers: [Offer] = [], waiting = 0
     private var open: (id: UInt32, index: Int, file: Int32)?
 
@@ -127,15 +127,15 @@ extension Data {
 /// Files that were copied on the other Mac, on their way to a folder of this app's own. Safe to use from any thread.
 final class FileFetch: NSObject, NSPasteboardItemDataProvider {
     /// Marks this app's own promises, so that they are never sent back.
-    static let mark = NSPasteboard.PasteboardType("local.blood-remote.files")
-    static var folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("local.blood-remote/Received", isDirectory: true)
+    static let mark = NSPasteboard.PasteboardType("com.nubosoftware.dock.files")
+    static var folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("com.nubosoftware.dock/Received", isDirectory: true)
     /// Up to this size they come before anybody pastes.
     static let early: UInt64 = 25_000_000
 
     enum State: Equatable { case promised, running, done, failed(String) }
     let id: UInt32, list: FileList, place: URL
     private let ask: (Data) -> Void, onFail: (String) -> Void
-    private let work = DispatchQueue(label: "blood.remote.files", qos: .userInitiated)
+    private let work = DispatchQueue(label: "com.nubosoftware.dock.files", qos: .userInitiated)
     private let lock = NSLock()
     private var _state = State.promised, _got: UInt64 = 0, _wanted = false, _heard = nowUs()
     // On `work`.
@@ -242,7 +242,7 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
         for (i, item) in list.items.enumerated() where item.kind == 3 { guard symlink(item.link, path(i)) == 0 else { return failed() } }
         // As for files from AirDrop: macOS checks programs among them before they run.
         var v = URLResourceValues()
-        v.quarantineProperties = [kLSQuarantineAgentNameKey as String: "Blood Remote", kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String]
+        v.quarantineProperties = [kLSQuarantineAgentNameKey as String: "Nubo Dock", kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String]
         for (i, item) in list.items.enumerated() where item.kind != 3 {
             var u = URL(fileURLWithPath: path(i))
             do { try u.setResourceValues(v) } catch { return fail("\(list.title) cannot be saved here: \(error.localizedDescription)") }
