@@ -29,6 +29,10 @@ final class Viewer {
     /// Input that waits until a copy is sent, so that a paste does not come first.
     private var heldBack: [() -> Void]?, holds = 0
     private var clipboard: Clipboard?, clipTimer: DispatchSourceTimer?, focused = false, controls = false
+    /// The host's version can take dropped files.
+    private var hostDrags = false
+    /// Files are being dragged on the host.
+    var onDrag: (FileFetch) -> Void = { _ in }
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     /// False when the host ended the session on purpose.
     private(set) var mayReturn = true
@@ -65,7 +69,7 @@ final class Viewer {
             t.setEventHandler { [weak self] in
                 guard let self, let peer = self.peer else { return }
                 if rd_alive_dead(&self.alive, nowUs()) == 1 { return peer.close("The other Mac stopped answering.") }
-                peer.send(kind: MSG_PING)
+                peer.send(kind: MSG_PING, flags: self.board != nil ? 1 : 0)
             }
             t.resume()
             beat = t
@@ -79,6 +83,7 @@ final class Viewer {
         c.onSkip = { [weak self] in self?.onClipSkip($0) }
         c.onProgress = { [weak self] in self?.onFiles($0) }
         c.onIdle = { [weak self] in self?.letGo() }
+        c.onDrag = { [weak self] in self?.onDrag($0) }
         clipboard = c
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.25, repeating: .milliseconds(250), leeway: .milliseconds(50))
@@ -95,6 +100,17 @@ final class Viewer {
     }
     /// For the viewer after this one.
     func lastClipSeen() -> Int { queue.sync { max(clipSeen, clipboard?.seen ?? -1) } }
+
+    /// Whether files can be dropped there now. The text says why not, if the user can change it.
+    func takesFiles() -> (Bool, String?) {
+        queue.sync {
+            guard heard, controls, clipboard != nil else { return (false, nil) }
+            return hostDrags ? (true, nil) : (false, "Update Nubo Dock on the other Mac to drop files there.")
+        }
+    }
+    func drop(_ files: [URL], x: UInt32, y: UInt32) { queue.async { self.clipboard?.offer({ files }, at: rd_Spot(x: x, y: y)) } }
+    /// This Mac goes on with a drag that began on the host.
+    func takeOver(_ f: FileFetch) { queue.async { self.inOrder { self.peer?.send(kind: MSG_DRAG, id: f.id) } } }
 
     private func inOrder(_ f: @escaping () -> Void) { if heldBack != nil { heldBack?.append(f) } else { f() } }
     private func letGo() {
@@ -164,6 +180,7 @@ final class Viewer {
         case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
         case Int(MSG_FILE_GET): clipboard?.asked(h, body)
         case Int(MSG_FILE_PART): clipboard?.part(h, body)
+        case Int(MSG_PING): hostDrags = h.flags & 1 != 0
         case Int(MSG_SHAPE): if let (image, s) = readShape(body) { onShape(image, s) }
         default: break
         }
@@ -264,6 +281,46 @@ final class RemoteView: NSView {
         viewer.onPointer = { [weak self] p, _ in DispatchQueue.main.async { self?.hostMoved(p) } }
         viewer.onShape = { [weak self] image, s in DispatchQueue.main.async { self?.shapeChanged(image, s) } }
         viewer.onPicture = { [weak self] image, _ in self?.show(image) }
+        viewer.onDrag = { [weak self] f in DispatchQueue.main.async { if let self, self.pressed { self.dragged = f } else { f.fail("") } } }
+        registerForDraggedTypes([.fileURL])
+    }
+
+    // Dragging files
+
+    /// The left button is down, and what is being dragged on the host with it.
+    private var pressed = false, dragged: FileFetch?
+    private func forgetDrag() { pressed = false; dragged?.fail(""); dragged = nil }
+
+    /// Files that leave the window go on as a drag on this Mac.
+    private func leaves(_ e: NSEvent) -> Bool {
+        guard pressed, let f = dragged, !f.over, let window, !window.frame.contains(window.convertPoint(toScreen: e.locationInWindow)) else { return false }
+        pressed = false; dragged = nil
+        viewer.takeOver(f)
+        // This view gets no button-up any more.
+        releaseAll()
+        DragOut(f).begin(from: self, e)
+        return true
+    }
+
+    private func spot(_ p: NSPoint) -> (UInt32, UInt32)? {
+        let r = videoRect
+        guard r.width > 1, r.height > 1, r.contains(p) else { return nil }
+        return (UInt32(max(0, min(1, (p.x - r.minX) / r.width)) * 65535), UInt32(max(0, min(1, (r.maxY - p.y) / r.height)) * 65535))
+    }
+    private var takes = false
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation {
+        let (ok, why) = s.draggingSource is DragOut ? (false, nil) : viewer.takesFiles()
+        takes = ok
+        if let why { viewer.onClipSkip(why) }
+        return draggingUpdated(s)
+    }
+    override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation {
+        takes && s.draggingSourceOperationMask.contains(.copy) && spot(convert(s.draggingLocation, from: nil)) != nil ? .copy : []
+    }
+    override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
+        guard takes, let (x, y) = spot(convert(s.draggingLocation, from: nil)), let files = Clipboard.dragged(s.draggingPasteboard) else { return false }
+        viewer.drop(files, x: x, y: y)
+        return true
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -370,6 +427,7 @@ final class RemoteView: NSView {
     }
     /// Keeps the last picture, dimmed, while the connection is made again.
     func lost() {
+        forgetDrag()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         video.opacity = 0.35
         drawn.isHidden = true
@@ -380,11 +438,11 @@ final class RemoteView: NSView {
     func releaseAll() { viewer.releaseAll(x: place.0, y: place.1) }
 
     override func mouseMoved(with e: NSEvent) { send(IN_MOVE, e) }
-    override func mouseDragged(with e: NSEvent) { send(IN_MOVE, e) }
+    override func mouseDragged(with e: NSEvent) { if !leaves(e) { send(IN_MOVE, e) } }
     override func rightMouseDragged(with e: NSEvent) { send(IN_MOVE, e) }
     override func otherMouseDragged(with e: NSEvent) { send(IN_MOVE, e) }
-    override func mouseDown(with e: NSEvent) { send(IN_BUTTON_DOWN, e, code: 0, clicks: e.clickCount) }
-    override func mouseUp(with e: NSEvent) { send(IN_BUTTON_UP, e, code: 0, clicks: e.clickCount) }
+    override func mouseDown(with e: NSEvent) { forgetDrag(); pressed = true; send(IN_BUTTON_DOWN, e, code: 0, clicks: e.clickCount) }
+    override func mouseUp(with e: NSEvent) { forgetDrag(); send(IN_BUTTON_UP, e, code: 0, clicks: e.clickCount) }
     override func rightMouseDown(with e: NSEvent) { send(IN_BUTTON_DOWN, e, code: 1, clicks: e.clickCount) }
     override func rightMouseUp(with e: NSEvent) { send(IN_BUTTON_UP, e, code: 1, clicks: e.clickCount) }
     override func otherMouseDown(with e: NSEvent) { send(IN_BUTTON_DOWN, e, code: 2, clicks: e.clickCount) }

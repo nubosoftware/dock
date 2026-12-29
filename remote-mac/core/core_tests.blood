@@ -238,12 +238,12 @@ test "clipboard forms never reach outside the copy" (seed: u64, mut random: std.
     let b: [u8; 64] = [0u8; 64]
     for _ in 0..40u64 {
         let size = random.pick(65)
-        std.bytes.store_u32_le_slice(mut b, 0, random.pick(6).to_u32())
+        std.bytes.store_u32_le_slice(mut b, 0, random.pick(9).to_u32())
         std.bytes.store_u32_le_slice(mut b, 4, match random.pick(3) { 0 => 0xffff_ffff, 1 => random.pick(70).to_u32(), _ => random.pick(20).to_u32() })
         let f = ClipForm { form: 0, len: 0, start: 0 }
         let at = random.pick(70)
         if clip_form(b[0..size], at, mut f) {
-            assert f.form >= 1 && f.form <= 5
+            assert f.form >= 1 && f.form <= 7 && (f.form != 6 || f.len == 8) && (f.form != 7 || f.len == 0)
             assert f.start == at + 8 && f.start + f.len.to_u64() <= size
         } else {
             let form = std.bytes.load_u32_le(b, 0)
@@ -348,4 +348,29 @@ test "file pieces grow on a quick network and give way when answers wait" {
 test "file messages have a limited size in both directions" {
     assert length_ok(FILE_GET, true, 16) && length_ok(FILE_GET, false, 16) && !length_ok(FILE_GET, true, 17)
     assert length_ok(FILE_PART, true, 65_552) && !length_ok(FILE_PART, false, 65_553) && !length_ok(FILE_PART, true, 15)
+}
+
+test "a drop has a place on the screen, and a drag has none" {
+    let b: [u8; 16] = [0; 16]
+    let s = Spot { x: 0, y: 0 }
+    let f = ClipForm { form: 0, len: 0, start: 0 }
+    assert put_spot(Spot { x: 7, y: 65535 }, mut b[8..16]) && parse_spot(b[8..16], mut s) && s.x == 7 && s.y == 65535
+    assert !put_spot(Spot { x: 65536, y: 0 }, mut b[8..16]) && !parse_spot(b[8..15], mut s)
+    b[0] = 6
+    b[4] = 8
+    assert clip_form(b[0..16], 0, mut f) && f.form == 6 && f.start == 8
+    b[4] = 7
+    assert !clip_form(b[0..16], 0, mut f)
+    b[0] = 7
+    assert !clip_form(b[0..16], 0, mut f)
+    b[4] = 0
+    assert clip_form(b[0..16], 0, mut f) && f.form == 7
+    b[0] = 8
+    assert !clip_form(b[0..16], 0, mut f)
+    b[10] = 1
+    assert !parse_spot(b[8..16], mut s)
+}
+
+test "only the viewer takes over a drag" {
+    assert length_ok(DRAG, true, 0) && !length_ok(DRAG, false, 0) && !length_ok(DRAG, true, 1)
 }

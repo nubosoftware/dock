@@ -167,10 +167,17 @@ final class Encoder {
 final class InputPlayer {
     private var held = rd_Held()
     private let source = CGEventSource(stateID: .hidSystemState)
-    private var last = CGPoint.zero
+    private(set) var last = CGPoint.zero
+    /// Bit 0 is the left one.
+    var buttons: UInt64 { held.buttons }
     let dryRun: Bool
     private(set) var count = 0
     init(dryRun: Bool) { self.dryRun = dryRun }
+
+    static func place(_ x: UInt32, _ y: UInt32) -> CGPoint {
+        let b = CGDisplayBounds(CGMainDisplayID())
+        return CGPoint(x: b.minX + Double(x) / 65535 * (b.width - 1), y: b.minY + Double(y) / 65535 * (b.height - 1))
+    }
 
     func play(_ input: rd_Input) {
         var e = input
@@ -178,10 +185,7 @@ final class InputPlayer {
         rd_held_apply(&held, &e)
         count += 1
         if dryRun { return }
-        let b = CGDisplayBounds(CGMainDisplayID())
-        if e.kind != IN_KEY_DOWN && e.kind != IN_KEY_UP {
-            last = CGPoint(x: b.minX + Double(e.x) / 65535 * (b.width - 1), y: b.minY + Double(e.y) / 65535 * (b.height - 1))
-        }
+        if e.kind != IN_KEY_DOWN && e.kind != IN_KEY_UP { last = Self.place(e.x, e.y) }
         let button = CGMouseButton(rawValue: e.code) ?? .left
         let event: CGEvent?
         switch Int(e.kind) {
@@ -229,8 +233,12 @@ final class Host {
         var dryRunInput = false
         /// Nil when copy and paste is off. It also stays off when the viewer may only look.
         var clipboard: NSPasteboard?
+        /// Where macOS puts what is being dragged.
+        var dragBoard = NSPasteboard(name: .drag)
         /// For tests.
         var onInput: ((rd_Input) -> Void)?
+        /// For tests, instead of a real drop when input is not played.
+        var onDrop: (([URL], rd_Spot) -> Void)?
         var bitrate: UInt32 = 30_000_000
         var lowLatency = true
         /// The second value says whether the video must contain the pointer.
@@ -252,6 +260,13 @@ final class Host {
     func stopFiles() { queue.async { self.clipboard?.stopFiles("Copying the files was stopped.") } }
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     private var peer: Peer?, peerKey: Data?
+    private let hand = HostDrag()
+    /// Dropped files that wait for their turn. While the host moves the pointer itself, the viewer's input waits in `waitingInput`.
+    private var drops: [([URL], rd_Spot)] = [], waitingInput: [rd_Input]?, handBusy = false
+    /// The viewer's version can take part in dragging files.
+    private var viewerDrags = false
+    /// The drag clipboard when the button went down, how often to look at it yet, and the list that was sent for this drag.
+    private var dragSeen = 0, dragLooks = 0, dragList: UInt32?, press = 0
     /// Local ports that lead to the relay.
     private var relayPorts: Set<UInt16> = []
     private var source: FrameSource?
@@ -314,6 +329,7 @@ final class Host {
         generation += 1
         peer = p; peerKey = key
         needKey = true
+        viewerDrags = false; dragLooks = 0; dragList = nil
         waiting = nil; latest = nil
         rd_pacer_start(options.bitrate, &pacer)
         p.onMessage = { [weak self] h, body in self?.handle(h, body) }
@@ -344,6 +360,8 @@ final class Host {
         pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
         encoder.stop()
         waiting = nil; latest = nil
+        drops = []; dragLooks = 0; dragList = nil; press += 1
+        if waitingInput != nil { waitingInput = [] }
         input.releaseAll()
         if door != nil { onStatus("Ready. Nobody is connected.") }
     }
@@ -353,13 +371,68 @@ final class Host {
         let c = Clipboard(queue: queue, board: board) { [weak p] kind, flags, id, body in p?.send(kind: kind, flags: flags, id: id, body: body) }
         c.onSkip = { [weak self] in self?.onClipSkip($0) }
         c.onProgress = { [weak self] in self?.onFiles($0) }
+        c.onDrop = { [weak self] files, spot in self?.drops.append((files, spot)); self?.nextDrop() }
         // What was copied here before the session stays here.
         clipboard = c
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(50))
-        t.setEventHandler { [weak c] in c?.check(); c?.tick() }
+        t.setEventHandler { [weak self, weak c] in c?.check(); c?.tick(); self?.nextDrop() }
         t.resume()
         clipTimer = t
+    }
+
+    // Dragging files
+
+    private func play(_ e: rd_Input) {
+        if waitingInput != nil { waitingInput?.append(e); return }
+        input.play(e)
+        options.onInput?(e)
+        if e.kind != IN_KEY_DOWN && e.kind != IN_KEY_UP { rd_tracker_viewer_moved(&tracker, e.x, e.y, nowUs()) }
+        guard viewerDrags, clipboard != nil else { return }
+        if e.kind == IN_BUTTON_DOWN && e.code == 0 { dragSeen = options.dragBoard.changeCount; dragLooks = 20; dragList = nil; press += 1 }
+        if e.kind == IN_BUTTON_UP && e.code == 0 { dragLooks = 0; dragList = nil; press += 1 }
+        if e.kind == IN_MOVE && dragLooks > 0 { lookForDrag() }
+    }
+
+    private func playWaiting() {
+        let all = waitingInput ?? []
+        waitingInput = nil; handBusy = false
+        all.forEach(play)
+        nextDrop()
+    }
+
+    /// The viewer began to drag something here. If it is files, the viewer gets their list, in case they are taken out of its window.
+    private func lookForDrag() {
+        guard options.dragBoard.changeCount != dragSeen else { return }
+        // Programs may fill it a moment after it changed.
+        dragLooks -= 1
+        guard options.dragBoard.types?.contains(.fileURL) == true else { return }
+        dragLooks = 0
+        let mine = press
+        clipboard?.offer({ [board = options.dragBoard] in Clipboard.dragged(board) }, at: nil) { [weak self] id in if let self, self.press == mine { self.dragList = id } }
+    }
+
+    /// The viewer's Mac goes on with this drag.
+    private func handOver(_ id: UInt32) {
+        guard id == dragList, input.buttons & 1 != 0, !handBusy else { return }
+        dragList = nil; dragLooks = 0
+        if input.dryRun { return input.releaseAll() }
+        handBusy = true; waitingInput = []
+        hand.refuse(at: input.last, letGo: { [weak self] in self?.queue.sync { self?.input.releaseAll() } }, done: { [weak self] in self?.queue.async { self?.playWaiting() } })
+    }
+
+    /// Not while somebody holds a button.
+    private func nextDrop() {
+        guard !handBusy, input.buttons == 0, !drops.isEmpty, input.dryRun || !CGEventSource.buttonState(.combinedSessionState, button: .left) else { return }
+        let (files, spot) = drops.removeFirst()
+        if input.dryRun { options.onDrop?(files, spot); return }
+        handBusy = true; waitingInput = []
+        hand.drop(files, at: InputPlayer.place(spot.x, spot.y)) { [weak self] ok in
+            self?.queue.async {
+                if !ok { self?.onClipSkip("The program at that place did not take the dropped files.") }
+                self?.playWaiting()
+            }
+        }
     }
 
     private func startBeat() {
@@ -370,7 +443,7 @@ final class Host {
         t.setEventHandler { [weak self] in
             guard let self, let peer = self.peer else { return }
             if rd_alive_dead(&self.alive, nowUs()) == 1 { return peer.close("") }
-            peer.send(kind: MSG_PING)
+            peer.send(kind: MSG_PING, flags: self.clipboard != nil ? 1 : 0)
         }
         t.resume()
         beat = t
@@ -424,10 +497,10 @@ final class Host {
             guard options.allowControl else { return }
             var e = rd_Input()
             if body.withUnsafeBytes({ rd_parse_input($0.bindMemory(to: UInt8.self).baseAddress, body.count, &e) }) == 1 {
-                input.play(e)
-                options.onInput?(e)
-                if e.kind != IN_KEY_DOWN && e.kind != IN_KEY_UP { rd_tracker_viewer_moved(&tracker, e.x, e.y, nowUs()) }
+                play(e)
             }
+        case Int(MSG_PING): viewerDrags = h.flags & 1 != 0
+        case Int(MSG_DRAG): handOver(h.id)
         case Int(MSG_CLIP): clipboard?.receive(h, body)
         case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
         case Int(MSG_FILE_GET): clipboard?.asked(h, body)

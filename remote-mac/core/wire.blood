@@ -19,6 +19,7 @@ pub const ACK: u32 = 3
 pub const EVENT: u32 = 4
 pub const KEY_REQUEST: u32 = 5
 /// Both ways, every two seconds, so that each side notices when the other is gone.
+/// Flags: bit 0 when this side takes part in dragging files. Older versions send 0.
 pub const PING: u32 = 9
 /// Both ways: a piece of what was copied, and the answer that asks for more. The header's `id` names the copy.
 /// Flags: bit 0 on the first piece, bit 1 on the last.
@@ -28,6 +29,8 @@ pub const CLIP_ACK: u32 = 12
 /// The answer: `u32` entry, `u32` status (0 is good), `u64` offset, then exactly the bytes that were asked for.
 pub const FILE_GET: u32 = 13
 pub const FILE_PART: u32 = 14
+/// Viewer to host: the files being dragged there go on to the viewer's Mac, so the host ends its drag. The header's `id` names the list.
+pub const DRAG: u32 = 15
 /// Host to viewer, before the host ends a session on purpose. The body is one of the reasons below.
 pub const BYE: u32 = 10
 
@@ -69,6 +72,7 @@ priv fn length_ok(kind: u32, from_viewer: bool, len: u32) -> bool {
     if kind == CLIP { return len > 0 && len <= CLIP_PIECE }
     if from_viewer {
         return (kind == ACK && len == 0) || (kind == EVENT && len == 32) || (kind == KEY_REQUEST && len == 0)
+            || (kind == DRAG && len == 0)
     }
     (kind == CONFIG && len > 0 && len <= 4096) || (kind == FRAME && len > 0 && len <= MAX_FRAME)
         || (kind == BYE && len == 4) || (kind == POINTER && len == 12) || (kind == SHAPE && len > 20 && len <= 20 + MAX_SHAPE * MAX_SHAPE * 4)
@@ -258,6 +262,7 @@ pub const MAX_CLIP: u32 = 8_388_608
 
 /// One form of what was copied. A copy is a row of these: `u32` form, `u32` length, then the bytes.
 /// Forms: 1 text in UTF-8, 2 RTF, 3 HTML, 4 PNG, 5 a list of files.
+/// Before a list of files, when it is not for the clipboard: 6 dropped by the viewer at a `Spot`, 7 being dragged on the host.
 @repr(C) @derive(Copy)
 pub struct ClipForm {
     pub form: u32
@@ -271,8 +276,32 @@ pub fn clip_form(src: [u8], at: u64, mut f: ClipForm) -> bool {
     if at > src.len() || src.len() - at < 8 { return false }
     let form = std.bytes.load_u32_le(src, at)
     let len = std.bytes.load_u32_le(src, at + 4)
-    if form < 1 || form > 5 || len.to_u64() > src.len() - at - 8 { return false }
+    if (form == 6 && len != 8) || (form == 7 && len != 0) { return false }
+    if form < 1 || form > 7 || len.to_u64() > src.len() - at - 8 { return false }
     f = ClipForm { form: form, len: len, start: at + 8 }
+    true
+}
+
+/// Where files were dropped: `u32` x, `u32` y, from 0 to 65535 across the shared screen.
+@repr(C) @derive(Copy)
+pub struct Spot {
+    pub x: u32
+    pub y: u32
+}
+
+pub fn put_spot(s: Spot, mut out: [u8]) -> bool {
+    if out.len() < 8 || s.x > 65535 || s.y > 65535 { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, s.x)
+    std.bytes.store_u32_le_slice(mut out, 4, s.y)
+    true
+}
+
+pub fn parse_spot(src: [u8], mut s: Spot) -> bool {
+    if src.len() != 8 { return false }
+    let x = std.bytes.load_u32_le(src, 0)
+    let y = std.bytes.load_u32_le(src, 4)
+    if x > 65535 || y > 65535 { return false }
+    s = Spot { x: x, y: y }
     true
 }
 

@@ -6,7 +6,7 @@ One app that shares a Mac's screen or controls another Mac. Apple silicon, macOS
 |---|---|
 | `core/` | Blood: message format and checks, input validation, frame pacing, bit rate, held keys, pointer tracking. Has no macOS code, so that a Windows app can use it too. |
 | `app/` | Swift: screen capture, video hardware, device key, access, connection, input playback, window. |
-| `tests/` | Checks of trust, access, lost connections, copy and paste, sign-in, the control channel and the relay over 127.0.0.1, with throwaway keys. |
+| `tests/` | Checks of trust, access, lost connections, copy and paste, dragging files, sign-in, the control channel and the relay over 127.0.0.1, with throwaway keys. |
 
 ## Build and test
 
@@ -40,12 +40,13 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Both sides ping every 2 seconds and give up after 10 seconds of silence. The viewer then connects again by itself, first directly and then through the relay, until its window is closed. A host that ends a session on purpose says why, and the viewer does not come back.
 - Copy and paste goes both ways as text, RTF, HTML and PNG, only in a session with control. The viewer sends only while its remote window has the focus. The host never sends what was copied before the session, and marks from password managers (nspasteboard.org) are respected. What arrives is kept from Universal Clipboard.
 - Copied files and folders (`Files.swift`): only a list is sent and promised on the other clipboard. Up to 25 MB then come at once, larger ones when somebody pastes, and that program waits for them. The receiver asks for each piece and slows down when answers begin to wait, so that the picture stays smooth. Paths are checked in the core, links are made last, and only listed files are given out. Received files are marked as downloaded, as with AirDrop.
+- Dragging files (`Drag.swift`) uses the same lists, pieces and checks, and leaves both clipboards alone. Files dropped on the remote window are fetched first, and then the host drops them at that place with its own pointer, so that every program there takes them as usual. They must be there before, because some programs read them as soon as a drag comes over them. The viewer's input waits meanwhile, for about a second. When the viewer drags files on the host, it gets their list. If they leave its window, the host lets go over a panel that takes nothing, and the drag goes on at the viewer's Mac as file promises. The ping's flag says that a version can do this, so older ones still connect.
 - One viewer at a time. A new one that is allowed takes over.
 
 ## Limits
 
 - Prototype: no outside security review. The keys and trusted Macs are one item in the login keychain. Other programs of the same user cannot read it but can overwrite it, and so replace this Mac's key and trusted list. Closing that gap needs an Apple Developer ID.
-- Main display only. No sound. Copy and paste leaves out text and pictures over 8 MB, and more than 20,000 files at once. Files lose Finder tags and other extended attributes.
+- Main display only. No sound. Copy and paste leaves out text and pictures over 8 MB, and more than 20,000 files at once. Files lose Finder tags and other extended attributes. Files cannot be dragged out of a full-screen remote window, and on the viewer's Mac only into programs that take file promises, such as Finder and Mail. If a drop on the host fails, only the host's window says so.
 - After a restart nothing is reachable until somebody logs in there, and with FileVault also unlocks the disk. The lock screen has not been tried. If the app crashes, it starts again only at the next login.
 - Network.framework has no public option to be the TLS server on an outgoing connection, which is why the relay needs the local bridge.
 - `build.sh` signs with Nubo's "Developer ID Application" certificate from the login keychain (or `SIGN_CERT`), so that permissions outlast a new build. Without it, macOS asks again after each build. A plain build is not notarized, so macOS blocks it on another Mac ("Apple could not verify…"). To notarize, save credentials once, then build with `NOTARY_PROFILE`:

@@ -11,6 +11,7 @@ Nubo Dock is an open source remote desktop for Macs. Sign in with the same Googl
 - **Fast picture.** Video is HEVC from the Mac's own video hardware. When the connection is slow, it skips frames instead of falling behind.
 - **Direct when possible.** Macs connect straight to each other. When they can't, they go through a relay, which cannot read what it passes on.
 - **Copy and paste both ways:** text, pictures, files and folders.
+- **Drag and drop both ways:** drag files into the remote window, or out of it.
 - **There when you need it.** It can open at login, keep the Mac awake while it has power, and reconnect by itself.
 
 ## Who can control your Mac

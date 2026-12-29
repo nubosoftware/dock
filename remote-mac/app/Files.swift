@@ -135,6 +135,10 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
     enum State: Equatable { case promised, running, done, failed(String) }
     let id: UInt32, list: FileList, place: URL
     private let ask: (Data) -> Void, onFail: (String) -> Void
+    /// When everything is there. Set before `start`.
+    var onDone: () -> Void = {}
+    /// The copied files and folders themselves, once they are there.
+    var places: [URL] { list.tops.map { place.appendingPathComponent($0) } }
     private let work = DispatchQueue(label: "com.nubosoftware.dock.files", qos: .userInitiated)
     private let lock = NSLock()
     private var _state = State.promised, _got: UInt64 = 0, _wanted = false, _heard = nowUs()
@@ -168,6 +172,11 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
             next()
         }
     }
+
+    /// Somebody pasted or dropped them.
+    func want() { locked { _wanted = true }; start() }
+    /// Waits until they are there. Not on the main thread.
+    func finish() -> Bool { want(); while !over { usleep(20_000) }; return state == .done }
 
     /// The connection ended, or the user gave up.
     func fail(_ why: String) {
@@ -247,7 +256,7 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
             var u = URL(fileURLWithPath: path(i))
             do { try u.setResourceValues(v) } catch { return fail("\(list.title) cannot be saved here: \(error.localizedDescription)") }
         }
-        locked { if _state == .running { _state = .done } }
+        if locked({ if _state == .running { _state = .done; return true }; return false }) { onDone() }
     }
 
     /// Removes what earlier copies left, unless it may still be in use.
@@ -285,8 +294,7 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
     /// Somebody pastes. That program waits until this returns, while this app goes on.
     func pasteboard(_ p: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
         guard type == .fileURL, let name = item.string(forType: Self.mark), list.tops.contains(name) else { return }
-        locked { _wanted = true }
-        start()
+        want()
         while !over {
             if Thread.isMainThread { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } else { usleep(20_000) }
         }

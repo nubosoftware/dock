@@ -81,6 +81,12 @@ pub fn alive_dead(a: rd.Alive, now_us: u64) -> u32 { flag(a.dead(now_us)) }
 @export("rd_clip_form")
 pub fn clip_form(src: [u8], at: u64, mut f: rd.ClipForm) -> u32 { flag(rd.clip_form(src, at, mut f)) }
 
+@export("rd_put_spot")
+pub fn put_spot(s: rd.Spot, mut out: [u8]) -> u32 { flag(rd.put_spot(s, mut out)) }
+
+@export("rd_parse_spot")
+pub fn parse_spot(src: [u8], mut s: rd.Spot) -> u32 { flag(rd.parse_spot(src, mut s)) }
+
 @export("rd_clip_start")
 pub fn clip_start(mut c: rd.ClipIn) { c = rd.ClipIn.start() }
 

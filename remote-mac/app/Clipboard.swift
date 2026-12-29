@@ -19,6 +19,14 @@ final class Clipboard {
     /// A list of files was sent and is not on the other clipboard yet.
     private var listing = false
     private var fetches: [FileFetch] = [], shownProgress: String?
+    /// The newest copy that is for the clipboard.
+    private var newest: UInt32 = 0
+    /// Lists of dragged files that wait until a copy is sent.
+    private var later: [() -> Void] = []
+    /// On the host: the viewer dropped files, which are here now.
+    var onDrop: (([URL], rd_Spot) -> Void)?
+    /// On the viewer: files are being dragged on the host.
+    var onDrag: ((FileFetch) -> Void)?
     private lazy var source = FileSource(queue: queue) { [send] id, body in send(Int(MSG_FILE_PART), 0, id, body) }
     /// What is being copied and how far it is, or nil.
     var onProgress: (String?) -> Void = { _ in }
@@ -49,7 +57,7 @@ final class Clipboard {
             self?.queue.async {
                 guard let self else { return }
                 self.reading = false
-                defer { if !self.busy { self.onIdle() } }
+                defer { self.idle() }
                 if let why { self.onSkip(why) }
                 guard same, let body else { return }
                 if let files {
@@ -114,7 +122,45 @@ final class Clipboard {
         waiting -= 1
         if out.isEmpty && (!listing || waiting > 0) { return }
         if out.isEmpty { listing = false } else { more() }
-        if !busy { onIdle() }
+        idle()
+    }
+
+    private func idle() {
+        if busy { return }
+        onIdle()
+        while !busy && !later.isEmpty { later.removeFirst()() }
+    }
+
+    /// Sends a list of files that is not for the clipboard: dropped at a place, or being dragged here. `sent` gets its number.
+    func offer(_ files: @escaping () -> [URL]?, at spot: rd_Spot?, sent: @escaping (UInt32) -> Void = { _ in }) {
+        reader.async { [weak self] in
+            guard let urls = files() else { return }
+            let made = Result { try FileList.make(urls.map { ($0 as NSURL).filePathURL ?? $0 }) }
+            self?.queue.async {
+                guard let self else { return }
+                switch made {
+                case .failure(let e): self.onSkip(e.localizedDescription)
+                case .success(let (d, list, places)):
+                    var out = Data()
+                    out.put(UInt32(spot == nil ? 7 : 6)); out.put(UInt32(spot == nil ? 0 : 8))
+                    if var spot {
+                        var b = Data(count: 8)
+                        guard b.withUnsafeMutableBytes({ rd_put_spot(&spot, $0.bindMemory(to: UInt8.self).baseAddress, 8) }) == 1 else { return }
+                        out.append(b)
+                    }
+                    out.put(UInt32(5)); out.put(UInt32(d.count)); out.append(d)
+                    guard out.count <= 8_388_608 else { return self.onSkip("Too many files to copy to the other Mac at once.") }
+                    self.later.append { self.start(out); self.source.offer(self.outID, list, places); sent(self.outID) }
+                    if !self.busy { self.idle() }
+                }
+            }
+        }
+    }
+
+    /// Files being dragged on this Mac, or nil. The drag has a clipboard of its own.
+    static func dragged(_ b: NSPasteboard) -> [URL]? {
+        guard let u = b.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !u.isEmpty else { return nil }
+        return u
     }
 
     func receive(_ h: rd_Header, _ body: Data) {
@@ -130,16 +176,23 @@ final class Clipboard {
         guard r & 4 != 0 else { return }
         let all = coming
         coming = Data()
-        var items: [(NSPasteboard.PasteboardType, Data)] = [], files: FileList?, next: UInt64 = 0, f = rd_ClipForm()
+        var items: [(NSPasteboard.PasteboardType, Data)] = [], files: FileList?, next: UInt64 = 0, f = rd_ClipForm(), spot: rd_Spot?, dragging = false
         while all.withUnsafeBytes({ rd_clip_form($0.bindMemory(to: UInt8.self).baseAddress, all.count, next, &f) }) == 1 {
             let d = all.subdata(in: Int(f.start)..<Int(f.start) + Int(f.len))
             if f.form == 5 { files = FileList(d); if files == nil { return } }
+            if f.form == 6 { var s = rd_Spot(); guard d.withUnsafeBytes({ rd_parse_spot($0.bindMemory(to: UInt8.self).baseAddress, 8, &s) }) == 1 else { return }; spot = s }
+            if f.form == 7 { dragging = true }
             if let t = Self.forms.first(where: { $0.0 == f.form })?.1, f.form != 1 || String(data: d, encoding: .utf8) != nil { items.append((t, d)) }
             next = f.start + UInt64(f.len)
         }
         // All of it or nothing.
         guard next == UInt64(all.count) else { return }
+        if spot != nil || dragging {
+            guard let files, items.isEmpty, !(spot != nil && dragging) else { return }
+            return arrived(files, h.id, spot)
+        }
         fetches.filter { !$0.wanted }.forEach { $0.fail("") }
+        newest = h.id
         if let files {
             guard items.isEmpty else { return }
             later = true
@@ -155,15 +208,29 @@ final class Clipboard {
 
     // Files
 
-    private func promise(_ list: FileList, _ id: UInt32) {
+    private func fetch(_ list: FileList, _ id: UInt32) -> FileFetch {
         let send = send, queue = queue
         let f = FileFetch(id: id, list: list, ask: { b in queue.async { send(Int(MSG_FILE_GET), 0, id, b) } }, onFail: { [weak self] why in queue.async { if !why.isEmpty { self?.onSkip(why) } } })
         fetches.removeAll { $0.over }
         fetches.append(f)
+        return f
+    }
+
+    /// Dropped files are fetched at once. Dragged ones only when the user takes them to this Mac.
+    private func arrived(_ list: FileList, _ id: UInt32, _ spot: rd_Spot?) {
+        guard let spot else { if let onDrag { onDrag(fetch(list, id)) }; return }
+        guard onDrop != nil else { return }
+        let f = fetch(list, id)
+        f.onDone = { [weak self, weak f] in self?.queue.async { if let f { self?.onDrop?(f.places, spot) } } }
+        f.want()
+    }
+
+    private func promise(_ list: FileList, _ id: UInt32) {
+        let send = send, queue = queue, f = fetch(list, id)
         // The program that pastes is answered on the main thread, so the promise is made there. This queue never waits for that thread.
         DispatchQueue.main.async { [weak self, board] in
             // Something newer may have come meanwhile.
-            guard let self, queue.sync(execute: { self.parts.id == id && !f.over }) else { return queue.async { send(Int(MSG_CLIP_ACK), 0, id, Data()) } }
+            guard let self, queue.sync(execute: { self.newest == id && !f.over }) else { return queue.async { send(Int(MSG_CLIP_ACK), 0, id, Data()) } }
             let change = f.promise(on: board)
             queue.async {
                 self.seen = max(self.seen, change)
@@ -186,6 +253,7 @@ final class Clipboard {
     /// The user stops it, or the session ended.
     func stopFiles(_ why: String) {
         source.withdraw()
+        later = []
         let all = fetches
         fetches = []
         all.forEach { f in f.fail(f.wanted || f.progress != nil ? why : ""); DispatchQueue.main.async { f.withdraw() } }

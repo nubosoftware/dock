@@ -21,7 +21,7 @@ func make(_ u: URL, _ d: Data) -> URL { try! fm.createDirectory(at: u.deletingLa
 /// Every path below a folder, with kind, size and contents.
 func tree(_ u: URL) -> [String: String] { var out: [String: String] = [:]; for case let p as String in fm.enumerator(atPath: u.path)! { let f = u.appendingPathComponent(p), a = try! fm.attributesOfItem(atPath: f.path), t = a[.type] as! FileAttributeType
     out[p.precomposedStringWithCanonicalMapping] = t == .typeSymbolicLink ? "-> " + (try! fm.destinationOfSymbolicLink(atPath: f.path)) : t == .typeDirectory ? "folder" : "\(try! Data(contentsOf: f).hashValue) \((a[.posixPermissions] as! Int) & 0o100) \(Int((a[.modificationDate] as! Date).timeIntervalSince1970))" }; return out }
-let hb = NSPasteboard(name: .init("com.nubosoftware.dock.test.fh.\(getpid())")), vb = NSPasteboard(name: .init("com.nubosoftware.dock.test.fv.\(getpid())"))
+let hb = NSPasteboard(name: .init("com.nubosoftware.dock.test.fh.\(getpid())")), vb = NSPasteboard(name: .init("com.nubosoftware.dock.test.fv.\(getpid())")), db = NSPasteboard(name: .init("com.nubosoftware.dock.test.fd.\(getpid())"))
 func copy(_ b: NSPasteboard, _ u: [URL]) { b.clearContents(); b.writeObjects(u as [NSURL]) }
 final class Paste { let p = Process(), o = Pipe(), to: URL, t0 = Date(); var took = 0.0, over = false; init(_ b: NSPasteboard, _ n: String) { to = dir(n); p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]); p.arguments = ["paste", b.name.rawValue, to.path]; p.standardOutput = o; p.terminationHandler = { _ in DispatchQueue.main.async { self.over = true; self.took = Date().timeIntervalSince(self.t0) } }; try! p.run() }
     func done(_ t: Double = 10) -> Int { wait(t) { over }; if !over { p.terminate(); return -9 }; return Int(String(decoding: o.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1 } }
@@ -53,7 +53,7 @@ print("--- between two sides")
 let ht = try Trust(vault: Mem()), vt = try Trust(vault: Mem()); try ht.add(viewer: Device(key: vt.identity.publicKey, name: "One"))
 var skips: [String] = [], keyTypes: [Bool] = [], progress: [String] = [], stops = 0
 var o = Host.Options(identity: ht.identity, trusted: { ht.viewer($0)?.name }, port: 47201, loopbackOnly: true, advertise: false, dryRunInput: true)
-o.clipboard = hb; o.makeSource = { q, _ in TestSource(queue: q, width: 1920, height: 1080) }; o.makePointer = { TestPointer() }
+o.clipboard = hb; o.dragBoard = db; o.onDrop = { f, s in DispatchQueue.main.async { dropped.append((f, s)) } }; o.makeSource = { q, _ in TestSource(queue: q, width: 1920, height: 1080) }; o.makePointer = { TestPointer() }
 o.onInput = { e in if e.kind == IN_KEY_DOWN { let has = hb.types?.contains(.fileURL) == true; DispatchQueue.main.async { keyTypes.append(has) } } }
 let h = Host(o); h.onClipSkip = { s in DispatchQueue.main.async { skips.append(s) } }; h.onFiles = { s in DispatchQueue.main.async { if let s { progress.append(s) } } }; try h.start(); wait(2) { h.listeningPort != 0 }
 vb.clearContents(); hb.clearContents()
@@ -75,6 +75,22 @@ p = Paste(hb, "to host again"); ok(p.done() == 5 && tree(p.to) == tree(a), "past
 copy(hb, [set[2], folder]); wait(3) { vb.types?.contains(.fileURL) == true && vb.pasteboardItems?.count == 2 }; p = Paste(vb, "to viewer"); ok(p.done() == 2 && tree(p.to)["big.bin"] == tree(a)["big.bin"] && tree(p.to).count == tree(folder).count + 2, "from the host to the viewer")
 let twin = [make(dir("x").appendingPathComponent("same.txt"), Data("1".utf8)), make(dir("y").appendingPathComponent("same.txt"), Data("2".utf8))]; copy(vb, twin); wait(3) { offered(hb) == ["same.txt", "same 2.txt"] }; p = Paste(hb, "twins"); ok(p.done() == 2 && Set(tree(p.to).keys) == ["same.txt", "same 2.txt"], "two files with the same name")
 
+print("--- dragging")
+var dropped: [([URL], rd_Spot)] = [], taken: [FileFetch] = []; viewer.onDrag = { f in DispatchQueue.main.async { taken.append(f) } }
+wait(4) { viewer.takesFiles().0 }; ok(viewer.takesFiles().0, "the host says that it takes dropped files")
+copy(vb, [set[0]]); wait(3) { offered(hb) == ["note.txt"] }; viewer.drop([set[2], folder], x: 1000, y: 65535); wait(5) { !dropped.isEmpty }
+if let (files, spot) = dropped.first { let to = dir("dropped"); for f in files { try fm.copyItem(at: f, to: to.appendingPathComponent(f.lastPathComponent)) }
+    ok(files.count == 2 && spot.x == 1000 && spot.y == 65535 && tree(to)["big.bin"] == tree(a)["big.bin"] && tree(to).count == tree(folder).count + 2, "dropped files arrive, with the place") } else { ok(false, "dropped files arrive, with the place") }
+p = Paste(hb, "after a drop"); ok(p.done() == 1 && tree(p.to)["note.txt"] == tree(a)["note.txt"], "what was copied before the drop can still be pasted")
+func mouse(_ k: Int) { viewer.send(rd_Input(kind: UInt32(k), x: 5, y: 5, code: 0, mods: 0, clicks: 1, dx: 0, dy: 0)) }
+/// Something is dragged on the host with the viewer's pointer.
+func drags(_ put: () -> Void) { mouse(Int(IN_BUTTON_DOWN)); pause(0.2); put(); mouse(Int(IN_MOVE)) }
+pause(2.2); let same = (hb.changeCount, vb.changeCount); drags { copy(db, [set[2], many]) }; wait(3) { !taken.isEmpty }; ok(taken.first?.list.tops == ["big.bin", "many"] && taken.first?.state == .promised, "the viewer hears which files are dragged, and gets none of them yet")
+if let f = taken.first { viewer.takeOver(f); viewer.releaseAll(x: 5, y: 5); var fine = false; DispatchQueue.global().async { let r = f.finish(); DispatchQueue.main.async { fine = r } }; wait(5) { fine }
+    ok(fine && fm.contentsEqual(atPath: set[2].path, andPath: f.places[0].path) && tree(f.places[1]) == tree(many), "taken over: the files arrive") }
+taken = []; drags { db.clearContents(); db.setString("words", forType: .string) }; pause(0.5); mouse(Int(IN_BUTTON_UP)); ok(taken.isEmpty, "dragged text is not sent")
+copy(db, [set[0]]); mouse(Int(IN_MOVE)); pause(0.5); ok(taken.isEmpty, "nothing is sent while no button is down"); ok(same == (hb.changeCount, vb.changeCount), "dragging leaves both clipboards alone")
+
 // A large one waits for the paste, and the pictures go on meanwhile.
 let large = make(base.appendingPathComponent("large.bin"), random(300_000_000)); func pace(_ s: Double, _ f: () -> Bool) -> (Double, Double) { let n = frames, l = viewer.takeLatencies().count, t = Date(); wait(s, f); let x = viewer.takeLatencies().dropFirst(l).sorted(); return (Double(frames - n) / Date().timeIntervalSince(t), x.isEmpty ? 0 : Double(x[x.count * 95 / 100]) / 1000) }
 let quiet = pace(1.0) { false }; let n0 = received(); copy(vb, [large]); wait(3) { offered(hb) == ["large.bin"] }; pause(0.6); ok(received() == n0, "a large file is not sent before anybody pastes"); progress = []
@@ -89,5 +105,5 @@ let huge = make(base.appendingPathComponent("huge.bin"), Data()); let hf = try F
 skips = []; progress = []; copy(vb, [huge]); wait(3) { offered(hb) == ["huge.bin"] }; when({ progress.contains { $0.hasPrefix("Receiving huge") } }) { h.stopFiles() }; p = Paste(hb, "stopped"); ok(p.done() == 0 && skips.contains { $0.contains("stopped") }, String(format: "stopped by the user after %.1f s: %@", p.took, skips.first ?? "-"))
 vb.clearContents(); vb.setString("text again", forType: .string); wait(3) { hb.string(forType: .string) == "text again" }; ok(hb.string(forType: .string) == "text again", "text works afterwards")
 copy(vb, [huge]); wait(3) { offered(hb) == ["huge.bin"] }; skips = []; progress = []; let left = received(); when({ progress.contains { $0.hasPrefix("Receiving huge") } }) { ok(received() == left + 1, "(it was copying)"); c.cancel() }; p = Paste(hb, "cut off"); ok(p.done() == 0 && p.took < 4, String(format: "the session ends while copying: the other program is let go after %.1f s", p.took)); pause(0.3); ok(received() == left && hb.pasteboardItems?.isEmpty != false, "nothing half-copied stays on the disk or the clipboard: \(skips.first ?? "-")")
-h.stop(); hb.releaseGlobally(); vb.releaseGlobally(); try? fm.removeItem(at: base)
+h.stop(); hb.releaseGlobally(); vb.releaseGlobally(); db.releaseGlobally(); try? fm.removeItem(at: base)
 print(bad == 0 ? "ALL OK" : "\(bad) FAILED"); exit(bad == 0 ? 0 : 1)
