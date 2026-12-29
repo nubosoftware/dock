@@ -49,7 +49,7 @@ Check from any computer:
 
 On each Mac:
 
-1. If it is signed in to another server, open **Advanced** and click **Sign Out**.
+1. If it is signed in to another server, click **Sign Out**.
 2. Set **Server** to `https://remote.example.com`. It is under **Advanced**, or on the sign-in screen of a new installation.
 3. Sign in with the same account on every Mac. The address must be in `ALLOWED_USERS`.
 4. On the Mac to be controlled, turn on **Can control this Mac** next to the other one. Switches that are already on stay on, because each Mac keeps its own list.

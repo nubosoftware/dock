@@ -9,11 +9,13 @@ struct MainView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(m.name).font(.headline)
-                    Text(m.connectedViewer.map { "\($0) is connected" } ?? m.serverLine).font(.callout).foregroundStyle(.secondary)
+                    Text(m.name).font(.headline).lineLimit(1)
+                    Text(m.connectedViewer.map { "\($0) is connected" } ?? m.serverLine).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(m.serverLine)
                 }
                 Spacer()
                 if m.connectedViewer != nil { Button("Disconnect") { m.disconnectViewer() } }
+                if m.accountState == .stopped { Button("Reconnect") { m.reconnect() } }
+                if !m.signedOut { Button("Sign Out") { m.signOut() } }
                 Button { m.advanced = true } label: { Label("Advanced", systemImage: "gearshape") }
             }
             if !m.needs.isEmpty { permissions }
@@ -130,7 +132,7 @@ struct AdvancedView: View {
                 Section("Account") {
                     if m.signedOut { TextField("Server", text: $m.server, prompt: Text(verbatim: "https://remote.example.com")) } else {
                         LabeledContent("Server", value: m.server)
-                        HStack { Spacer(); if m.accountState == .stopped { Button("Reconnect") { m.reconnect() } }; Button("Sign Out") { m.signOut() } }
+                        Text("Sign out to use another server.").font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 Section {

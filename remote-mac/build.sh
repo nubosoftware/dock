@@ -6,7 +6,9 @@ BLOOD=${BLOOD:-$HOME/.blood/bin/blood}
 APP="build/Nubo Dock.app"
 # A new bundle, so that a running copy is not changed underneath.
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# Made by ../branding/make-icon.sh.
+cp app/AppIcon.icns "$APP/Contents/Resources/"
 (cd core && "$BLOOD" build rd --emit staticlib --opt 3 --emit-header ../build/rd_core.h -o ../build/librd_core.a)
 swiftc -O -swift-version 5 -target arm64-apple-macos15.0 -import-objc-header app/Bridge.h app/*.swift build/librd_core.a -o "$APP/Contents/MacOS/NuboDock"
 cat > "$APP/Contents/Info.plist" <<'P'
@@ -16,6 +18,7 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>CFBundleIdentifier</key><string>com.nubosoftware.dock</string>
 <key>CFBundleName</key><string>Nubo Dock</string>
 <key>CFBundleExecutable</key><string>NuboDock</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>

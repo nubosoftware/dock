@@ -65,7 +65,7 @@ export async function start(over: Partial<Config> = {}, now?: () => number, port
   const ticket = generateKeyPairSync("ed25519");
   const cfg: Config = {
     publicUrl: "", dbPath: ":memory:", ticketKey: ticket.privateKey, signup: "open", trustProxy: true, relays: [{ id: "r1", address: "relay.test:443", tls: true }],
-    providers: [{ name: "google", label: "Google", discovery: `${idp.url}/.well-known/openid-configuration`, clientId: "client", clientSecret: "secret" }], ...over,
+    providers: [{ name: "google", label: "Google", discovery: `${idp.url}/.well-known/openid-configuration`, scope: "openid email", clientId: "client", clientSecret: "secret" }], ...over,
   };
   const app = build(cfg, now);
   await new Promise<void>((r) => app.server.listen(port, "127.0.0.1", r));

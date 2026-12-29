@@ -1,14 +1,18 @@
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { b64u, sha256 } from "./crypto.ts";
 
-export type ProviderConfig = { name: string; label: string; discovery: string; clientId: string; clientSecret: string };
-export type Identity = { issuer: string; subject: string; verifiedEmail: string | null };
+export type ProviderConfig = { name: string; label: string; discovery: string; scope: string; clientId: string; clientSecret: string };
+export type Identity = { issuer: string; subject: string; verifiedEmail: string | null; /** Only to show to the user. */ email: string | null };
 type Meta = { issuer: string; authorization_endpoint: string; token_endpoint: string; keys: JWTVerifyGetKey };
 
+/** An address that is safe to show, or null. */
+const shown = (v: unknown) => typeof v === "string" && v.length <= 254 && /^[^@]+@[^@]+$/.test(v) && !/[\p{C}\s]/u.test(v) ? v : null;
+
 export const google = (clientId: string, clientSecret: string): ProviderConfig =>
-  ({ name: "google", label: "Google", discovery: "https://accounts.google.com/.well-known/openid-configuration", clientId, clientSecret });
+  ({ name: "google", label: "Google", discovery: "https://accounts.google.com/.well-known/openid-configuration", scope: "openid email", clientId, clientSecret });
+// A work account can have no email. `profile` adds the name it signs in with.
 export const microsoft = (clientId: string, clientSecret: string): ProviderConfig =>
-  ({ name: "microsoft", label: "Microsoft", discovery: "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration", clientId, clientSecret });
+  ({ name: "microsoft", label: "Microsoft", discovery: "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration", scope: "openid email profile", clientId, clientSecret });
 
 export class Provider {
   readonly cfg: ProviderConfig;
@@ -28,7 +32,7 @@ export class Provider {
   async authUrl(redirectUri: string, state: string, nonce: string, verifier: string): Promise<string> {
     const u = new URL((await this.load()).authorization_endpoint);
     for (const [k, v] of Object.entries({
-      client_id: this.cfg.clientId, response_type: "code", scope: "openid email", redirect_uri: redirectUri,
+      client_id: this.cfg.clientId, response_type: "code", scope: this.cfg.scope, redirect_uri: redirectUri,
       state, nonce, code_challenge: b64u(sha256(verifier)), code_challenge_method: "S256", prompt: "select_account",
     })) u.searchParams.set(k, v);
     return u.href;
@@ -50,6 +54,6 @@ export class Provider {
     if (p.nonce !== nonce) throw new Error("wrong nonce");
     // Microsoft lets a tenant put any address in `email`, so only an explicit "verified" claim counts.
     const verified = p.email_verified === true || p.xms_edov === true;
-    return { issuer, subject: p.sub!, verifiedEmail: verified && typeof p.email === "string" ? p.email.toLowerCase() : null };
+    return { issuer, subject: p.sub!, verifiedEmail: verified && typeof p.email === "string" ? p.email.toLowerCase() : null, email: shown(p.email) ?? shown(p.preferred_username) };
   }
 }

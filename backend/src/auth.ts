@@ -6,6 +6,7 @@ import type { Config } from "./config.ts";
 import type { Db } from "./db.ts";
 import { Expiring, RateLimit } from "./limits.ts";
 import { Provider, type Identity } from "./oidc.ts";
+import { esc, page } from "./page.ts";
 
 export class HttpError extends Error {
   status: number;
@@ -13,7 +14,7 @@ export class HttpError extends Error {
 }
 type Pending = { browser: string; provider: Provider; nonce: string; verifier: string } &
   ({ kind: "app"; challenge: string; redirect: string; appState: string } | { kind: "device"; deviceCode: string });
-type DeviceFlow = { userCode: string; challenge: string; name: string; user: string | null; denied: boolean; lastPoll: number };
+type DeviceFlow = { userCode: string; challenge: string; name: string; user: string | null; email: string | null; denied: boolean; lastPoll: number };
 
 const LETTERS = "BCDFGHJKLMNPQRSTVWXZ"; // RFC 8628 suggests no vowels, so codes do not spell words
 const cleanName = (v: unknown) => {
@@ -21,16 +22,8 @@ const cleanName = (v: unknown) => {
   if (!s || s.length > 64) throw new HttpError(400, "bad_request");
   return s;
 };
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 export const json = (res: ServerResponse, status: number, body: unknown) =>
   void res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(body));
-export const page = (res: ServerResponse, status: number, title: string, body: string) =>
-  void res.writeHead(status, {
-    "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
-  }).end(`<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title>
-<style>:root{color-scheme:light dark}body{font:17px/1.5 system-ui;max-width:26rem;margin:15vh auto;padding:0 1rem}button,input{font:inherit;padding:.5rem .8rem;margin:.25rem .25rem .25rem 0}code{word-break:break-all}</style>
-<h1>${esc(title)}</h1>${body}</html>`);
 
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = []; let n = 0;
@@ -47,10 +40,10 @@ export class Auth {
   private db: Db;
   private providers: Map<string, Provider>;
   private pending = new Expiring<Pending>(600);
-  private codes = new Expiring<{ user: string; challenge: string }>(60);
+  private codes = new Expiring<{ user: string; email: string | null; challenge: string }>(60);
   private devices = new Expiring<DeviceFlow>(600);
   private userCodes = new Expiring<string>(600);
-  private confirms = new Expiring<{ browser: string; deviceCode: string; user: string }>(300);
+  private confirms = new Expiring<{ browser: string; deviceCode: string; user: string; email: string | null }>(300);
   private limit = new RateLimit(30, 0.5);
   private onEnroll: (user: string) => void;
 
@@ -127,22 +120,22 @@ export class Auth {
     this.db.audit(now, "user.signed_in", { user });
     if (p.kind === "app") {
       const u = new URL(p.redirect);
-      u.searchParams.set("code", this.issue(user, p.challenge));
+      u.searchParams.set("code", this.issue(user, who.email, p.challenge));
       u.searchParams.set("state", p.appState);
       return void res.writeHead(303, { location: u.href, "cache-control": "no-store", "referrer-policy": "no-referrer" }).end();
     }
     const d = this.devices.get(p.deviceCode);
     if (!d) return page(res, 400, "Code expired", "<p>Start again on the computer you are adding.</p>");
     const confirm = token();
-    if (!this.confirms.set(confirm, { browser: p.browser, deviceCode: p.deviceCode, user })) throw new HttpError(503, "busy");
+    if (!this.confirms.set(confirm, { browser: p.browser, deviceCode: p.deviceCode, user, email: who.email })) throw new HttpError(503, "busy");
     page(res, 200, "Add this computer?", `<p>It calls itself <b>${esc(d.name)}</b> and shows the code <b>${d.userCode}</b>.</p>
 <p>Continue only if you started this yourself, on that computer. It will see your list of computers.</p>
 <form method="post" action="/device/confirm"><input type="hidden" name="confirm" value="${confirm}"><button name="answer" value="yes">Add computer</button><button name="answer" value="no">Cancel</button></form>`);
   }
 
-  private issue(user: string, challenge: string): string {
+  private issue(user: string, email: string | null, challenge: string): string {
     const code = token();
-    if (!this.codes.set(code, { user, challenge })) throw new HttpError(503, "busy");
+    if (!this.codes.set(code, { user, email, challenge })) throw new HttpError(503, "busy");
     return code;
   }
 
@@ -151,7 +144,7 @@ export class Auth {
     if (!isToken(b.code_challenge, 43, 43)) throw new HttpError(400, "bad_request");
     const raw = Array.from({ length: 8 }, () => LETTERS[randomInt(LETTERS.length)]).join("");
     const userCode = `${raw.slice(0, 4)}-${raw.slice(4)}`, deviceCode = token();
-    if (this.userCodes.get(raw) || !this.devices.set(deviceCode, { userCode, challenge: b.code_challenge, name, user: null, denied: false, lastPoll: -Infinity })
+    if (this.userCodes.get(raw) || !this.devices.set(deviceCode, { userCode, challenge: b.code_challenge, name, user: null, email: null, denied: false, lastPoll: -Infinity })
       || !this.userCodes.set(raw, deviceCode)) throw new HttpError(503, "busy");
     json(res, 200, { device_code: deviceCode, user_code: userCode, verification_uri: `${this.cfg.publicUrl}/device`, expires_in: 600, interval: 5 });
   }
@@ -160,7 +153,7 @@ export class Auth {
     const b = await readJson(req), code = typeof b.device_code === "string" ? b.device_code : "", d = this.devices.get(code);
     if (!d) throw new HttpError(400, "expired_token");
     if (d.denied) { this.devices.delete(code); throw new HttpError(400, "access_denied"); }
-    if (d.user) { this.devices.delete(code); return json(res, 200, { code: this.issue(d.user, d.challenge) }); }
+    if (d.user) { this.devices.delete(code); return json(res, 200, { code: this.issue(d.user, d.email, d.challenge) }); }
     const t = performance.now(), early = t - d.lastPoll < 4000;
     d.lastPoll = t;
     throw new HttpError(400, early ? "slow_down" : "authorization_pending");
@@ -182,8 +175,8 @@ ${[...this.providers.values()].map((p) => `<button name="provider" value="${esc(
     if (!c || !d || d.user || d.denied) return page(res, 400, "Code expired", "<p>Start again on the computer you are adding.</p>");
     this.userCodes.delete(d.userCode.replace("-", ""));
     if (f.get("answer") !== "yes") { d.denied = true; return page(res, 200, "Cancelled", "<p>The computer was not added.</p>"); }
-    d.user = c.user;
-    page(res, 200, "Computer added", "<p>You can close this page.</p>");
+    d.user = c.user; d.email = c.email;
+    page(res, 200, "Computer added", "<p>You can close this page.</p>", "ok");
   }
 
   private async enroll(req: IncomingMessage, res: ServerResponse) {
@@ -201,6 +194,6 @@ ${[...this.providers.values()].map((p) => `<button name="provider" value="${esc(
       key.id, c.user, key.spki, name, b.platform as string, b.can_host ? 1 : 0, now, now);
     this.db.audit(now, "device.enrolled", { user: c.user, device: key.id });
     this.onEnroll(c.user);
-    json(res, 200, { device: key.id, user: c.user });
+    json(res, 200, { device: key.id, user: c.user, email: c.email }); // the email is not kept
   }
 }

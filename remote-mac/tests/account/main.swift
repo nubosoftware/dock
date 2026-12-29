@@ -33,15 +33,18 @@ var server = startServer()
 /// Stands in for the browser: follows redirects and keeps cookies.
 var lastPage = ""
 func browser(_ u: URL) { let s = URLSession(configuration: .ephemeral); s.dataTask(with: u) { d, _, _ in DispatchQueue.main.async { lastPage = d.map { String(decoding: $0, as: UTF8.self) } ?? "" } }.resume() }
-final class Mac { let trust: Trust, account: Account; var signedIn: Bool?, revoked: [String] = [], keys: [Data] = []
+final class Mac { let trust: Trust, account: Account; var signedIn: Bool?, who: [String?] = [], revoked: [String] = [], keys: [Data] = []
   init(_ t: Trust? = nil, _ o: String = origin) { trust = try! t ?? Trust(vault: Mem()); account = Account(origin: o, trust: trust)
-    account.onSignedIn = { [unowned self] in signedIn = $0 }; account.onRevoked = { [unowned self] ids in revoked += ids; keys += trust.revoke(ids) } }
+    account.onSignedIn = { [unowned self] in signedIn = $0 }; account.onEnrolled = { [unowned self] in who = [$0, $1] }; account.onRevoked = { [unowned self] ids in revoked += ids; keys += trust.revoke(ids) } }
   func signIn() { account.signIn(provider: "google", open: browser); wait(8) { self.account.state == .online || self.account.state == .signedOut } } }
 
 let a = Mac(), b = Mac()
 a.account.connect(); wait(5) { a.account.state == .signedOut }; ok(a.account.state == .signedOut && a.signedIn == false, "not registered: \(a.account.problem)")
 a.signIn(); ok(a.account.state == .online && a.signedIn == true, "signed in and online \(a.account.problem)")
-wait(1) { !lastPage.isEmpty }; ok(lastPage.contains("You can go back to the app"), "the browser says to go back")
+ok(a.who == ["google", "alice@example.com"], "learns which account it is: \(a.who)")
+for (e, p, w) in [("a@b.com", "google", "Signed in as a@b.com (Google)"), ("a@b.com", "microsoft", "Signed in as a@b.com (Microsoft)"), (nil, "microsoft", "Signed in with Microsoft"), (nil, nil, "Signed in"), ("a@b.com", nil, "Signed in as a@b.com")] as [(String?, String?, String)] { let g = signedInLine(email: e, provider: p); ok(g == w, "says '\(g)'") }
+for x in ["a\u{202e}b@c.com", "a\nb@c.com", "nobody", String(repeating: "x", count: 250) + "@c.com"] { ok(shownEmail(x) == nil, "an email that could mislead is not shown") }
+wait(1) { !lastPage.isEmpty }; ok(lastPage.contains("Go back to Nubo Dock. You can close this tab."), "the browser says to go back")
 b.signIn(); wait(3) { !a.account.devices.isEmpty && !b.account.devices.isEmpty }
 ok(a.account.devices.map(\.id) == [b.trust.identity.id] && a.account.devices[0].online && b.account.devices.map(\.id) == [a.trust.identity.id], "each sees the other online: \(a.account.devices.map(\.name))")
 ok(a.account.devices.first?.key == b.trust.identity.publicKey && a.trust.viewers.isEmpty && a.trust.hosts.isEmpty, "being on the same account gives no trust")

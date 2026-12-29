@@ -93,19 +93,19 @@ final class CodeCatcher {
 
     private func answer(_ c: NWConnection, _ line: String) {
         let parts = line.split(separator: " ")
-        func reply(_ status: String, _ text: String) {
-            let html = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Nubo Dock</title><body style=\"font:17px -apple-system;margin:20vh auto;max-width:26em;padding:0 1em\"><p>\(text)"
+        func reply(_ status: String, _ title: String, _ text: String, ok: Bool = false) {
+            let html = signInPage(title, text, ok: ok)
             let head = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
             c.send(content: Data((head + html).utf8), contentContext: .finalMessage, completion: .contentProcessed { _ in })
         }
-        guard parts.count == 3, parts[0] == "GET", let u = URLComponents(string: String(parts[1])), u.path == "/callback" else { return reply("404 Not Found", "Nothing here.") }
+        guard parts.count == 3, parts[0] == "GET", let u = URLComponents(string: String(parts[1])), u.path == "/callback" else { return reply("404 Not Found", "Nothing here", "Go back to Nubo Dock.") }
         func value(_ n: String) -> String? { let v = (u.queryItems ?? []).filter { $0.name == n }; return v.count == 1 ? v[0].value : nil }
-        guard done != nil, value("state") == state else { return reply("400 Bad Request", "This sign-in is no longer active. Go back to the app and try again.") }
+        guard done != nil, value("state") == state else { return reply("400 Bad Request", "Sign-in expired", "This sign-in is no longer active. Go back to Nubo Dock and try again.") }
         if let code = value("code"), !code.isEmpty {
-            reply("200 OK", "You can go back to the app.")
+            reply("200 OK", "You're signed in", "Go back to Nubo Dock. You can close this tab.", ok: true)
             finish(.success(code))
         } else {
-            reply("200 OK", "Sign-in was cancelled. Go back to the app to try again.")
+            reply("200 OK", "Sign-in cancelled", "Go back to Nubo Dock to try again.")
             finish(.failure(Failure("Sign-in was cancelled.")))
         }
     }
@@ -113,6 +113,19 @@ final class CodeCatcher {
 
 /// What the service answered, as its own code.
 struct Refusal: Error { let code: String }
+
+/// The address, if it is safe to show.
+func shownEmail(_ s: String?) -> String? {
+    guard let s, s.utf8.count <= 254, s.split(separator: "@", omittingEmptySubsequences: false).filter({ !$0.isEmpty }).count == 2, s.filter({ $0 == "@" }).count == 1 else { return nil }
+    let hidden: Set<Unicode.GeneralCategory> = [.control, .format, .lineSeparator, .paragraphSeparator, .spaceSeparator, .unassigned, .privateUse, .surrogate]
+    return s.unicodeScalars.contains { hidden.contains($0.properties.generalCategory) } ? nil : s
+}
+/// Neither is known after signing in with an older app, and the email not with an older server.
+func signedInLine(email: String?, provider: String?) -> String {
+    let p = ["google": "Google", "microsoft": "Microsoft"][provider ?? ""]
+    if let email { return "Signed in as \(email)" + (p.map { " (\($0))" } ?? "") }
+    return "Signed in" + (p.map { " with \($0)" } ?? "")
+}
 
 final class Account: NSObject, URLSessionWebSocketDelegate {
     enum State: Equatable {
@@ -138,6 +151,8 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     var onKeyRefused: (_ provider: String?) -> Void = { _ in }
     /// Whether this Mac is registered. Kept between launches.
     var onSignedIn: (Bool) -> Void = { _ in }
+    /// Which account it was, to show to the user.
+    var onEnrolled: (_ provider: String, _ email: String?) -> Void = { _, _ in }
     /// Session offers and refusals.
     var onPush: ([String: Any]) -> Void = { _ in }
 
@@ -180,7 +195,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
                 guard let self, mine == self.attempt else { return }
                 switch r {
                 case .failure(let e): fail(e.localizedDescription)
-                case .success(let code): self.enroll(code, verifier) { why, code in
+                case .success(let code): self.enroll(code, verifier) { why, code, email in
                     guard mine == self.attempt else { return }
                     if let why {
                         fail(why)
@@ -188,6 +203,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
                         return
                     }
                     self.stopCatching()
+                    self.onEnrolled(provider, email)
                     self.onSignedIn(true)
                     self.connect()
                 }
@@ -201,7 +217,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     /// The browser may still be reading its page.
     private func stopCatching() { let c = catcher; catcher = nil; DispatchQueue.main.asyncAfter(deadline: .now() + 2) { c?.stop() } }
 
-    private func enroll(_ code: String, _ verifier: String, done: @escaping (_ why: String?, _ code: String?) -> Void) {
+    private func enroll(_ code: String, _ verifier: String, done: @escaping (_ why: String?, _ code: String?, _ email: String?) -> Void) {
         var name = computerName()
         while name.utf16.count > 64 { name.removeLast() }
         var r = URLRequest(url: URL(string: origin + "/v1/devices")!)
@@ -210,14 +226,14 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         do {
             let sig = try trust.identity.sign("rd-enroll-v1\0\(origin)\0\(code)")
             r.httpBody = try JSONSerialization.data(withJSONObject: ["code": code, "code_verifier": verifier, "public_key": base64url(trust.identity.spki), "name": name, "platform": "macos", "can_host": true, "sig": base64url(sig)] as [String: Any])
-        } catch { return done(error.localizedDescription, nil) }
+        } catch { return done(error.localizedDescription, nil, nil) }
         let id = trust.identity.id
         session.dataTask(with: r) { d, response, e in
-            if let e { return done("The server did not answer: \(e.localizedDescription)", nil) }
+            if let e { return done("The server did not answer: \(e.localizedDescription)", nil, nil) }
             let m = d.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
-            if (response as? HTTPURLResponse)?.statusCode == 200, m?["device"] as? String == id { return done(nil, nil) }
+            if (response as? HTTPURLResponse)?.statusCode == 200, m?["device"] as? String == id { return done(nil, nil, shownEmail(m?["email"] as? String)) }
             let code = m?["error"] as? String ?? "http \((response as? HTTPURLResponse)?.statusCode ?? 0)"
-            done(Self.explain(code), code)
+            done(Self.explain(code), code, nil)
         }.resume()
     }
 

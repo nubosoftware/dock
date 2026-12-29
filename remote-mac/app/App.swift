@@ -38,6 +38,9 @@ final class Model: ObservableObject {
     static let builtInServer = Bundle.main.object(forInfoDictionaryKey: "NuboDockServer") as? String ?? ""
     @Published var accountState = Account.State.signedOut
     @Published var accountStatus = ""
+    /// Which account this Mac is signed in with, kept between launches because the server does not know the email.
+    @Published private var accountEmail = UserDefaults.standard.string(forKey: "accountEmail")
+    @Published private var accountProvider = UserDefaults.standard.string(forKey: "accountProvider")
     @Published private var accessProblem = ""
     private var account: Account?, access: Access?
     /// The Mac on screen.
@@ -107,7 +110,7 @@ final class Model: ObservableObject {
         switch accountState {
         case .signedOut, .signingIn: return "Not signed in"
         case .connecting: return "Connecting…"
-        case .online: return "Signed in"
+        case .online: return signedInLine(email: accountEmail, provider: accountProvider)
         case .waiting, .stopped: return "Not connected to the server"
         }
     }
@@ -168,7 +171,11 @@ final class Model: ObservableObject {
             self.accountState = a.state; self.accountStatus = a.problem
             self.access?.heard(a.listed ? a.devices : nil)
         }
-        a.onSignedIn = { UserDefaults.standard.set($0, forKey: "signedIn") }
+        a.onSignedIn = { [weak self] on in
+            UserDefaults.standard.set(on, forKey: "signedIn")
+            if !on { self?.remember(nil, nil) }
+        }
+        a.onEnrolled = { [weak self] in self?.remember($0, $1) }
         a.onRevoked = { [weak self] ids in
             guard let self else { return }
             self.access?.revoked(ids)
@@ -189,6 +196,11 @@ final class Model: ObservableObject {
         }
         account = a
         return a
+    }
+
+    private func remember(_ provider: String?, _ email: String?) {
+        accountProvider = provider; accountEmail = email
+        UserDefaults.standard.set(provider, forKey: "accountProvider"); UserDefaults.standard.set(email, forKey: "accountEmail")
     }
 
     func signIn(_ provider: String) { renewed = false; startSignIn(provider) }
@@ -212,7 +224,7 @@ final class Model: ObservableObject {
     func reconnect() { account?.connect() }
     func signOut() {
         UserDefaults.standard.set(false, forKey: "signedIn")
-        account?.signOut { [weak self] in self?.accountStatus = "Signed out. Macs that are switched on can still control this one on the same network." }
+        account?.signOut { [weak self] in self?.remember(nil, nil); self?.accountStatus = "Signed out. Macs that are switched on can still control this one on the same network." }
     }
 
     // Sharing this Mac: always while another Mac may control it

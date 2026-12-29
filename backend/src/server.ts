@@ -1,11 +1,12 @@
 import { createPublicKey } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import { WebSocketServer } from "ws";
-import { Auth, HttpError, json, page } from "./auth.ts";
+import { Auth, HttpError, json } from "./auth.ts";
 import { Channel } from "./channel.ts";
 import type { Config } from "./config.ts";
 import { Db } from "./db.ts";
 import { RateLimit } from "./limits.ts";
+import { page } from "./page.ts";
 
 export function build(cfg: Config, now?: () => number) {
   const db = new Db(cfg.dbPath), channel = new Channel(cfg, db, now), auth = new Auth(cfg, db, (u) => channel.enrolled(u));

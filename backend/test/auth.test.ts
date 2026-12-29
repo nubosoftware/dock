@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import test, { after, before } from "node:test";
 import { fromEnv } from "../src/config.ts";
 import { b64u, parseKey, sha256, token } from "../src/crypto.ts";
+import { google, microsoft } from "../src/oidc.ts";
 import { newKey, sigOf, start, type Srv } from "./helpers.ts";
 
 let s: Srv;
@@ -25,6 +26,28 @@ test("same email at another issuer or subject is another user", async () => {
   const users = [];
   for (const sub of ["m1", "m2"]) users.push((await (await s.post("/v1/devices", s.enrollBody(newKey(), await codeFor(sub), v))).json() as any).user);
   assert.notEqual(users[0], users[1]);
+});
+
+test("enrolling tells the app the email to show, and the server keeps no copy", async () => {
+  const enrollAs = async (sub: string, claims: object) => {
+    const v = token(), { res } = await s.signIn(await s.fetch(s.startUrl(b64u(sha256(v)))), sub, claims as any);
+    return await (await s.post("/v1/devices", s.enrollBody(newKey(), new URL(res.headers.get("location")!).searchParams.get("code")!, v))).json() as any;
+  };
+  assert.equal((await enrollAs("e1", { email: "Eve@Example.com", email_verified: true })).email, "Eve@Example.com");
+  assert.equal((await enrollAs("e2", { email: "work@example.com" })).email, "work@example.com"); // Microsoft does not say that it is verified
+  assert.equal((await enrollAs("e3", {})).email, null);
+  assert.equal((await enrollAs("e5", { preferred_username: "me@example.com" })).email, "me@example.com"); // a Microsoft work account without an email
+  assert.equal((await enrollAs("e6", { email: "mail@example.com", preferred_username: "me@example.com" })).email, "mail@example.com");
+  assert.equal((await enrollAs("e7", { preferred_username: "+1 555 0100" })).email, null);
+  for (const bad of [7, "no address", `${"x".repeat(250)}@example.com`, "a\u202eb@example.com", "a\nb@example.com"]) assert.equal((await enrollAs("e4", { email: bad })).email, null);
+  const tables = s.app.db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'");
+  for (const t of tables) assert.doesNotMatch(JSON.stringify(s.app.db.all(`SELECT * FROM ${t.name}`)), /example\.com/i);
+});
+
+test("Microsoft is asked for the sign-in name too, and it never counts as a verified email", async () => {
+  assert.equal(microsoft("a", "b").scope, "openid email profile"); assert.equal(google("a", "b").scope, "openid email");
+  const t = await start({ signup: ["boss@example.com"] });
+  try { assert.equal((await t.signIn(await t.fetch(t.startUrl(token())), "z", { preferred_username: "boss@example.com" })).res.status, 403); } finally { await t.stop(); }
 });
 
 test("only loopback may receive the code", async () => {

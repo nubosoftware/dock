@@ -88,7 +88,7 @@ Joining alone gives no access. The backend refuses statements about devices that
 1. The app opens the system browser at `GET /v1/auth/start?provider=google|microsoft&code_challenge=…&state=…&redirect_uri=…`, with PKCE S256. `redirect_uri` is `http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>`, and `state` is 16 to 128 base64url characters.
 2. The backend runs the OpenID Connect code flow with its own state, nonce and PKCE.
 3. The browser returns to the app with a one-time code, valid for 60 seconds.
-4. The app calls `POST /v1/devices` and gets `{"device","user"}`:
+4. The app calls `POST /v1/devices` and gets `{"device","user","email"}`:
 
 ```json
 {"code":"…","code_verifier":"…","public_key":"<SPKI, base64url>","name":"Mac mini","platform":"macos|windows","can_host":true,"sig":"…"}
@@ -96,7 +96,7 @@ Joining alone gives no access. The backend refuses statements about devices that
 
 `sig` covers `"rd-enroll-v1\0" + server origin + "\0" + code`. Everywhere in this document, signatures are ECDSA P-256 with SHA-256, as raw `r||s` (64 bytes) in base64url without padding, and `\0` is one zero byte.
 
-Users are identified by issuer and subject, never by email. Accounts are not merged because emails match.
+Users are identified by issuer and subject, never by email. Accounts are not merged because emails match. `email` in the reply to enrolling is only for showing which account it is. It can be null, is not always verified by the provider, and the backend does not keep it.
 
 **Without a screen:** `POST /v1/auth/device` with `name` and `code_challenge` returns `device_code`, `user_code` and `verification_uri` to open on another device, in the style of RFC 8628. The app polls `POST /v1/auth/device/token` with `device_code` every 5 seconds until it gets a `code`, then enrolls as above. While waiting, the error is `authorization_pending` or `slow_down`; it ends with `access_denied` or `expired_token`. Enrolling this way does not make the device trusted by any other device.
 
