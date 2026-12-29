@@ -248,6 +248,8 @@ final class Host {
     private var clipboard: Clipboard?, clipTimer: DispatchSourceTimer?
     /// Something was copied here that cannot be sent.
     var onClipSkip: (String) -> Void = { _ in }
+    var onFiles: (String?) -> Void = { _ in }
+    func stopFiles() { queue.async { self.clipboard?.stopFiles("Copying the files was stopped.") } }
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     private var peer: Peer?, peerKey: Data?
     /// Local ports that lead to the relay.
@@ -335,7 +337,8 @@ final class Host {
         generation += 1
         peer = nil; peerKey = nil
         beat?.cancel(); beat = nil
-        clipTimer?.cancel(); clipTimer = nil; clipboard = nil
+        clipTimer?.cancel(); clipTimer = nil
+        clipboard?.stopFiles("The connection ended before the files were copied."); clipboard = nil
         onViewer(nil)
         source?.stop(); source = nil
         pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
@@ -349,11 +352,12 @@ final class Host {
         guard let board = options.clipboard, options.allowControl else { return }
         let c = Clipboard(queue: queue, board: board) { [weak p] kind, flags, id, body in p?.send(kind: kind, flags: flags, id: id, body: body) }
         c.onSkip = { [weak self] in self?.onClipSkip($0) }
+        c.onProgress = { [weak self] in self?.onFiles($0) }
         // What was copied here before the session stays here.
         clipboard = c
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(50))
-        t.setEventHandler { [weak c] in c?.check() }
+        t.setEventHandler { [weak c] in c?.check(); c?.tick() }
         t.resume()
         clipTimer = t
     }
@@ -426,6 +430,8 @@ final class Host {
             }
         case Int(MSG_CLIP): clipboard?.receive(h, body)
         case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
+        case Int(MSG_FILE_GET): clipboard?.asked(h, body)
+        case Int(MSG_FILE_PART): clipboard?.part(h, body)
         case Int(MSG_KEY_REQUEST):
             needKey = true
             sendAgain()

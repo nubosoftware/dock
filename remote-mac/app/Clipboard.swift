@@ -1,4 +1,4 @@
-// Copy and paste between the two Macs. Sends what was copied as text, RTF, HTML and PNG. Files are left out.
+// Copy and paste between the two Macs. Sends what was copied as text, RTF, HTML and PNG. For files see Files.swift.
 import AppKit
 import CryptoKit
 
@@ -15,7 +15,13 @@ final class Clipboard {
     /// Something was copied that cannot be sent.
     var onSkip: (String) -> Void = { _ in }
     /// Something is still being read or sent.
-    var busy: Bool { reading || !out.isEmpty }
+    var busy: Bool { reading || !out.isEmpty || listing }
+    /// A list of files was sent and is not on the other clipboard yet.
+    private var listing = false
+    private var fetches: [FileFetch] = [], shownProgress: String?
+    private lazy var source = FileSource(queue: queue) { [send] id, body in send(Int(MSG_FILE_PART), 0, id, body) }
+    /// What is being copied and how far it is, or nil.
+    var onProgress: (String?) -> Void = { _ in }
     var onIdle: () -> Void = {}
 
     /// `send` and everything else here run on `queue`. Sends what was copied after `seen`, or after now.
@@ -37,7 +43,7 @@ final class Clipboard {
         seen = now
         reading = true
         reader.async { [board, weak self] in
-            let (body, why) = Self.read(board)
+            let (body, why, files) = Self.read(board)
             // Not if something else was copied meanwhile. The next check takes that.
             let same = board.changeCount == now
             self?.queue.async {
@@ -46,6 +52,11 @@ final class Clipboard {
                 defer { if !self.busy { self.onIdle() } }
                 if let why { self.onSkip(why) }
                 guard same, let body else { return }
+                if let files {
+                    self.start(body)
+                    self.listing = true
+                    return self.source.offer(self.outID, files.list, files.places)
+                }
                 let sum = SHA256.hash(data: body)
                 // What just came from the other Mac must not go back.
                 guard sum != self.last else { return }
@@ -55,10 +66,17 @@ final class Clipboard {
         }
     }
 
-    private static func read(_ b: NSPasteboard) -> (Data?, String?) {
+    private static func read(_ b: NSPasteboard) -> (Data?, String?, (list: FileList, places: [String])?) {
         let types = b.types ?? []
-        if types.isEmpty || types.contains(where: { secret.contains($0.rawValue) }) { return (nil, nil) }
-        if types.contains(where: files.contains) { return (nil, "Copied files are not sent to the other Mac.") }
+        if types.isEmpty || types.contains(where: { secret.contains($0.rawValue) }) || types.contains(FileFetch.mark) { return (nil, nil, nil) }
+        if types.contains(where: files.contains) {
+            guard let urls = b.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else { return (nil, "These files cannot be copied to the other Mac. Save them in a folder first.", nil) }
+            do {
+                let (d, list, places) = try FileList.make(urls.map { ($0 as NSURL).filePathURL ?? $0 })
+                var out = Data(); out.put(UInt32(5)); out.put(UInt32(d.count)); out.append(d)
+                return (out, nil, (list, places))
+            } catch { return (nil, error.localizedDescription, nil) }
+        }
         var out = Data(), tooLarge = false
         for (form, type) in forms {
             var d: Data?
@@ -70,11 +88,11 @@ final class Clipboard {
             for n in [form, UInt32(d.count)] { withUnsafeBytes(of: n.littleEndian) { out.append(contentsOf: $0) } }
             out.append(d)
         }
-        return (out.isEmpty ? nil : out, tooLarge ? "Part of what was copied is over 8 MB and is not sent to the other Mac." : nil)
+        return (out.isEmpty ? nil : out, tooLarge ? "Part of what was copied is over 8 MB and is not sent to the other Mac." : nil, nil)
     }
 
     private func start(_ body: Data) {
-        out = body; at = 0; waiting = 0
+        out = body; at = 0; waiting = 0; listing = false
         outID &+= 1
         more()
     }
@@ -94,33 +112,84 @@ final class Clipboard {
     func acknowledged(_ id: UInt32) {
         guard id == outID, waiting > 0 else { return }
         waiting -= 1
-        guard !out.isEmpty else { return }
-        more()
+        if out.isEmpty && (!listing || waiting > 0) { return }
+        if out.isEmpty { listing = false } else { more() }
         if !busy { onIdle() }
     }
 
     func receive(_ h: rd_Header, _ body: Data) {
         let r = rd_clip_take(&parts, h.id, h.flags, UInt32(body.count))
-        send(Int(MSG_CLIP_ACK), 0, h.id, Data())
+        // The last one is answered when the copy is on the clipboard.
+        var answered = false
+        func answer() { if !answered { answered = true; send(Int(MSG_CLIP_ACK), 0, h.id, Data()) } }
+        var later = false
+        defer { if !later { answer() } }
         if r & 2 != 0 { coming = Data() }
         guard r & 1 != 0 else { return coming = Data() }
         coming.append(body)
         guard r & 4 != 0 else { return }
         let all = coming
         coming = Data()
-        var items: [(NSPasteboard.PasteboardType, Data)] = [], next: UInt64 = 0, f = rd_ClipForm()
+        var items: [(NSPasteboard.PasteboardType, Data)] = [], files: FileList?, next: UInt64 = 0, f = rd_ClipForm()
         while all.withUnsafeBytes({ rd_clip_form($0.bindMemory(to: UInt8.self).baseAddress, all.count, next, &f) }) == 1 {
             let d = all.subdata(in: Int(f.start)..<Int(f.start) + Int(f.len))
+            if f.form == 5 { files = FileList(d); if files == nil { return } }
             if let t = Self.forms.first(where: { $0.0 == f.form })?.1, f.form != 1 || String(data: d, encoding: .utf8) != nil { items.append((t, d)) }
             next = f.start + UInt64(f.len)
         }
         // All of it or nothing.
-        guard next == UInt64(all.count), !items.isEmpty else { return }
+        guard next == UInt64(all.count) else { return }
+        fetches.filter { !$0.wanted }.forEach { $0.fail("") }
+        if let files {
+            guard items.isEmpty else { return }
+            later = true
+            return promise(files, h.id)
+        }
+        guard !items.isEmpty else { return }
         last = SHA256.hash(data: all)
         // Not passed on to other devices by Universal Clipboard.
         board.prepareForNewContents(with: .currentHostOnly)
         for (t, d) in items { board.setData(d, forType: t) }
         seen = board.changeCount
+    }
+
+    // Files
+
+    private func promise(_ list: FileList, _ id: UInt32) {
+        let send = send, queue = queue
+        let f = FileFetch(id: id, list: list, ask: { b in queue.async { send(Int(MSG_FILE_GET), 0, id, b) } }, onFail: { [weak self] why in queue.async { if !why.isEmpty { self?.onSkip(why) } } })
+        fetches.removeAll { $0.over }
+        fetches.append(f)
+        // The program that pastes is answered on the main thread, so the promise is made there. This queue never waits for that thread.
+        DispatchQueue.main.async { [weak self, board] in
+            // Something newer may have come meanwhile.
+            guard let self, queue.sync(execute: { self.parts.id == id && !f.over }) else { return queue.async { send(Int(MSG_CLIP_ACK), 0, id, Data()) } }
+            let change = f.promise(on: board)
+            queue.async {
+                self.seen = max(self.seen, change)
+                send(Int(MSG_CLIP_ACK), 0, id, Data())
+                if list.total <= FileFetch.early { f.start() }
+            }
+        }
+    }
+
+    func asked(_ h: rd_Header, _ body: Data) { source.asked(h, body) }
+    func part(_ h: rd_Header, _ body: Data) { fetches.first { $0.id == h.id }?.part(body) }
+
+    /// A few times a second.
+    func tick() {
+        fetches.forEach { $0.check() }
+        let p = fetches.compactMap(\.progress).last ?? source.progress
+        if p != shownProgress { shownProgress = p; onProgress(p) }
+    }
+
+    /// The user stops it, or the session ended.
+    func stopFiles(_ why: String) {
+        source.withdraw()
+        let all = fetches
+        fetches = []
+        all.forEach { f in f.fail(f.wanted || f.progress != nil ? why : ""); DispatchQueue.main.async { f.withdraw() } }
+        if shownProgress != nil { shownProgress = nil; onProgress(nil) }
     }
 }
 

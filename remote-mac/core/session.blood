@@ -259,3 +259,40 @@ pub fn approval_code(hash: [u8]) -> u32 {
     for i in 0..8u64 { n = (n * 256 + hash[i].to_u64()) % 1_000_000 }
     n.to_u32()
 }
+
+/// How many pieces of a file may be on their way. Grows while answers come quickly and shrinks when they start to wait,
+/// because pictures and input wait behind them on the same connection.
+@repr(C) @derive(Copy)
+pub struct Flow {
+    pub window: u32
+    pub waiting: u32
+    /// The quickest answer so far, which is about what the network needs.
+    pub best_us: u64
+    pub calm: u32
+}
+
+priv const MAX_WINDOW: u32 = 32
+
+pub fn Flow.start() -> Flow { Flow { window: 2, waiting: 0, best_us: 0xffff_ffff_ffff_ffff, calm: 0 } }
+/// True when another piece may be asked for, which then counts.
+pub fn Flow.ask(mut f: Flow) -> bool {
+    if f.waiting >= f.window { return false }
+    f.waiting += 1
+    true
+}
+/// An answer came, this long after it was asked for.
+pub fn Flow.answer(mut f: Flow, took_us: u64) {
+    if f.waiting > 0 { f.waiting -= 1 }
+    if took_us < f.best_us { f.best_us = took_us }
+    let extra = took_us - f.best_us
+    if extra > 40_000 {
+        f.window = if f.window > 2 { f.window / 2 } else { 1 }
+        f.calm = 0
+    } else if extra < 15_000 {
+        f.calm += 1
+        if f.calm >= f.window {
+            f.calm = 0
+            if f.window < MAX_WINDOW { f.window += 1 }
+        }
+    }
+}

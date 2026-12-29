@@ -23,6 +23,11 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <!-- Plain HTTP only for a development server on this Mac. The app itself refuses it elsewhere. -->
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSLocalNetworkUsageDescription</key><string>Blood Remote finds and connects to your other Macs on this network.</string>
+<key>NSDesktopFolderUsageDescription</key><string>Blood Remote reads files there when you copy them for the other Mac.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>Blood Remote reads files there when you copy them for the other Mac.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>Blood Remote reads files there when you copy them for the other Mac.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>Blood Remote reads files there when you copy them for the other Mac.</string>
+<key>NSNetworkVolumesUsageDescription</key><string>Blood Remote reads files there when you copy them for the other Mac.</string>
 <key>NSBonjourServices</key><array><string>_bloodremote._tcp</string><string>_bloodpair._tcp</string></array>
 </dict></plist>
 P

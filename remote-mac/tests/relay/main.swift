@@ -20,18 +20,20 @@ server.standardOutput = out; out.fileHandleForReading.readabilityHandler = { h i
 try server.run(); wait(10) { log.contains("relay 127.0.0.1") }
 if !log.contains("relay 127.0.0.1") { print("FAIL the dev server did not start"); server.terminate(); exit(1) }
 
+let hb = NSPasteboard(name: .init("local.blood-remote.test.rh.\(getpid())")), vb = NSPasteboard(name: .init("local.blood-remote.test.rv.\(getpid())")); hb.clearContents(); vb.clearContents()
+let files = FileManager.default.temporaryDirectory.appendingPathComponent("blood-relay-\(getpid())"); try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true); FileFetch.folder = files.appendingPathComponent("received")
 final class Mac { let trust = try! Trust(vault: Mem()), account: Account; var door: RelayHost, host: Host?, status = "", ends: ((String) -> Void)?; var connector: Connector?, pushes: [[String: Any]] = []
   init() { account = Account(origin: origin, trust: trust); door = RelayHost(trust: trust); door.host = { [unowned self] in host }
     account.onRevoked = { [unowned self] ids, w in trust.revoke(ids, withApproved: w).forEach { host?.dismiss($0) } }
     account.onPush = { [unowned self] m in pushes.append(m); if m["type"] as? String == "session.offer" { door.offer(m, account: account) } else if m["type"] as? String == "session.rejected" { connector?.rejected(m) } }
     account.signIn(provider: "google") { u in URLSession(configuration: .ephemeral).dataTask(with: u).resume() }; wait(8) { self.account.state == .online || self.account.state == .signedOut } }
   func share(_ p: UInt16) { var o = Host.Options(identity: trust.identity, trusted: { [trust] in trust.viewer($0)?.name }, port: p, loopbackOnly: true, advertise: false, dryRunInput: true)
-    o.makeSource = { q, _ in TestSource(queue: q, width: 1920, height: 1080) }; o.makePointer = { TestPointer() }
+    o.makeSource = { q, _ in TestSource(queue: q, width: 1920, height: 1080) }; o.makePointer = { TestPointer() }; o.clipboard = hb
     let h = Host(o); h.onStatus = { s in DispatchQueue.main.async { self.status = s } }; try! h.start(); host = h; wait(2) { h.listeningPort != 0 } } }
 final class Try { var route: Route?, why: String?, frames = 0, lost = 0, viewer: Viewer?; let c: Connector; let started = Date(); var took = 0.0
   init(_ m: Mac, _ h: Mac, _ direct: NWEndpoint?, always: Bool = false, account: Bool = true) {
     c = Connector(to: Device(key: h.trust.identity.publicKey, name: "Host"), direct: { direct }, trust: m.trust, account: account ? m.account : nil, alwaysRelay: always); m.connector = c
-    c.prepare = { [unowned self] v in viewer = v; frames = 0; v.onPicture = { [weak self] _, _ in DispatchQueue.main.async { self?.frames += 1 } } }
+    c.prepare = { [unowned self] v in viewer = v; v.board = vb; frames = 0; v.onPicture = { [weak self] _, _ in DispatchQueue.main.async { self?.frames += 1 } } }
     c.onConnected = { [unowned self] _, r in route = r; took = Date().timeIntervalSince(started) }; c.onEnd = { [unowned self] in why = $0 }; c.onLost = { [unowned self] _ in lost += 1; route = nil }; c.start() }
   func settle(_ t: Double = 8, _ n: Int = 30) -> Try { wait(t) { self.why != nil || self.frames > n }; return self }
   var text: String { "\(route?.rawValue ?? "not connected"), \(frames) frames\(why.map { ", " + $0 } ?? "")" } }
@@ -50,6 +52,12 @@ print("     direct: \(pace(t))"); t.c.cancel(); wait(2) { h.status.hasPrefix("Re
 t = Try(v, h, at(47151), always: true).settle(); ok(t.route == .relay && t.frames > 30, "always use relay: \(t.text)"); wait(1) { h.status.contains("Relay") }; ok(h.status.contains("(Relay)"), "host shows: \(h.status)")
 print("     relay:  \(pace(t))"); let relayFps = lastFps
 t.viewer!.send(rd_Input(kind: UInt32(IN_MOVE), x: 9, y: 9, code: 0, mods: 0, clicks: 0, dx: 0, dy: 0)); wait(1) { h.host!.snapshot().inputs > 0 }; ok(h.host!.snapshot().inputs > 0, "input arrives through the relay")
+// 20 MB, which come without a paste, one way and then the other.
+for (from, to, way) in [(vb, hb, "to the host"), (hb, vb, "to the viewer")] {
+  var d = Data(count: 20_000_000); d.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }; let u = files.appendingPathComponent("\(way).bin"); try d.write(to: u); t.viewer!.focus(true)
+  let n0 = t.frames, t0 = Date(); from.clearContents(); from.writeObjects([u as NSURL]); wait(3) { to.pasteboardItems?.first?.string(forType: FileFetch.mark) == u.lastPathComponent }
+  let got = (to.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.first, s = Date().timeIntervalSince(t0), f = Double(t.frames - n0) / s
+  ok(got != nil && FileManager.default.contentsEqual(atPath: u.path, andPath: got!.path), String(format: "a 20 MB file %@ through the relay in %.1f s, video %.0f fps meanwhile", way, s, f)) }
 let y = Try(x, h, nil).settle(); ok(y.route == nil && y.frames == 0 && y.why!.contains("not_trusted") && t.why == nil, "untrusted viewer, told early: \(y.text)")
 h.door.answersEarly = false
 let z = Try(x, h, nil).settle(); ok(z.route == nil && z.frames == 0 && z.why != nil && t.why == nil, "untrusted viewer with a valid ticket, stopped by the key check: \(z.text)")
@@ -97,4 +105,4 @@ v.account.disconnect(); server.terminate(); server.waitUntilExit()
 t = Try(v, h, at(47151)).settle(); ok(t.route == .direct && t.frames > 30, "direct with the backend off: \(t.text)"); t.c.cancel()
 t = Try(v, h, nil, always: true).settle(); ok(t.why!.contains("no_server"), "relay with the backend off: \(t.text)")
 if relayFps < 55 { print("note: only \(Int(relayFps)) fps through the relay; is this Mac busy?") }
-h.host!.stop(); print(bad == 0 ? "ALL OK" : "\(bad) FAILED"); exit(bad == 0 ? 0 : 1)
+h.host!.stop(); hb.releaseGlobally(); vb.releaseGlobally(); try? FileManager.default.removeItem(at: files); print(bad == 0 ? "ALL OK" : "\(bad) FAILED"); exit(bad == 0 ? 0 : 1)

@@ -101,3 +101,15 @@ pub fn approval_fresh(issued: u64, expires: u64, now: u64) -> u32 { flag(rd.appr
 
 @export("rd_approval_code")
 pub fn approval_code(hash: [u8]) -> u32 { rd.approval_code(hash) }
+
+@export("rd_file_entry")
+pub fn file_entry(src: [u8], at: u64, mut e: rd.FileEntry) -> u32 { flag(rd.file_entry(src, at, mut e)) }
+
+@export("rd_flow_start")
+pub fn flow_start(mut f: rd.Flow) { f = rd.Flow.start() }
+
+@export("rd_flow_ask")
+pub fn flow_ask(mut f: rd.Flow) -> u32 { flag(f.ask()) }
+
+@export("rd_flow_answer")
+pub fn flow_answer(mut f: rd.Flow, took_us: u64) { f.answer(took_us) }

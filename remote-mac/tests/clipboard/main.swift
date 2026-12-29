@@ -58,8 +58,8 @@ pasted = []; a.key(9, .command); wait(1) { !pasted.isEmpty }; ok(pasted.count ==
 
 func stays(_ what: String, _ f: () -> Void) { text(vb, "mark"); wait(2) { has(hb) == "mark" }; f(); pause(0.8); ok(has(hb) == "mark", what) }
 stays("passwords stay") { put(vb, [(.string, Data("secret".utf8)), (.init("org.nspasteboard.ConcealedType"), Data())]) }
-stays("files stay") { put(vb, [(.string, Data("a.txt".utf8)), (.fileURL, Data("file:///tmp/a.txt".utf8))]) }
-ok(skips.contains { $0.contains("files") }, "and it says so")
+stays("a file that is not there stays") { put(vb, [(.string, Data("a.txt".utf8)), (.fileURL, Data("file:///nowhere/a.txt".utf8))]) }
+ok(skips.contains { $0.contains("cannot be read") }, "and it says so: \(skips.last ?? "")")
 skips = []; stays("over 8 MB stays") { text(vb, String(repeating: "y", count: 8_400_000)) }; ok(skips.contains { $0.contains("8 MB") }, "and it says so")
 text(vb, "still works"); wait(2) { has(hb) == "still works" }; ok(has(hb) == "still works", "the next copy works")
 a.viewer.focus(false); pause(0.1); text(vb, "private"); pause(0.8); ok(has(hb) == "still works", "nothing is sent after the window lost the focus")

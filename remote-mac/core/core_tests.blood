@@ -278,12 +278,12 @@ test "clipboard forms never reach outside the copy" (seed: u64, mut random: std.
         let f = ClipForm { form: 0, len: 0, start: 0 }
         let at = random.pick(70)
         if clip_form(b[0..size], at, mut f) {
-            assert f.form >= 1 && f.form <= 4
+            assert f.form >= 1 && f.form <= 5
             assert f.start == at + 8 && f.start + f.len.to_u64() <= size
         } else {
             let form = std.bytes.load_u32_le(b, 0)
             let len = std.bytes.load_u32_le(b, 4).to_u64()
-            assert !(at == 0 && size >= 8 && form >= 1 && form <= 4 && len <= size - 8)
+            assert !(at == 0 && size >= 8 && form >= 1 && form <= 5 && len <= size - 8)
         }
     }
 }
@@ -340,4 +340,71 @@ test "the approval code is the big-endian number modulo a million" {
     // 18446744073709551615
     assert approval_code(b) == 551_615
     assert approval_code(b[0..7]) == 1_000_000
+}
+
+fn entry_with(path: [u8], mut b: [u8], mut e: FileEntry) -> bool {
+    std.bytes.store_u32_le_slice(mut b, 0, 1)
+    std.bytes.store_u32_le_slice(mut b, 4, path.len().to_u32())
+    for i in 0..path.len() { b[32 + i] = path[i] }
+    file_entry(b[0..32 + path.len()], 0, mut e)
+}
+
+test "file paths cannot lead out of their folder" {
+    let e = FileEntry { kind: 0, path_len: 0, link_len: 0, mode: 0, size: 0, changed: 0, start: 0 }
+    let b: [u8; 64] = [0u8; 64]
+    assert entry_with(b"a.txt", mut b, mut e) && e.start == 32 && e.path_len == 5
+    assert entry_with(b"a/b", mut b, mut e) && entry_with(b"...", mut b, mut e) && entry_with(b".x/..y", mut b, mut e)
+    assert !entry_with(b"", mut b, mut e)
+    assert !entry_with(b"/etc", mut b, mut e)
+    assert !entry_with(b"a/", mut b, mut e)
+    assert !entry_with(b"a//b", mut b, mut e)
+    assert !entry_with(b".", mut b, mut e)
+    assert !entry_with(b"..", mut b, mut e)
+    assert !entry_with(b"../a", mut b, mut e)
+    assert !entry_with(b"a/..", mut b, mut e)
+    assert !entry_with(b"a/../b", mut b, mut e)
+    assert !entry_with(b"a/./b", mut b, mut e)
+    assert !entry_with(b"a\0b", mut b, mut e)
+}
+
+test "a list entry never reaches outside the list" (seed: u64, mut random: std.Tape) {
+    let b: [u8; 96] = [97u8; 96]
+    let read: u64 = 0
+    for _ in 0..40u64 {
+        let size = random.pick(97)
+        let path = random.pick(70).to_u32()
+        let link = random.pick(4).to_u32()
+        std.bytes.store_u32_le_slice(mut b, 0, random.pick(5).to_u32())
+        std.bytes.store_u32_le_slice(mut b, 4, path)
+        std.bytes.store_u32_le_slice(mut b, 8, link)
+        std.bytes.store_u32_le_slice(mut b, 12, random.pick(2).to_u32())
+        std.bytes.store_u32_le_slice(mut b, 16, random.pick(2).to_u32())
+        std.bytes.store_u32_le_slice(mut b, 20, 0)
+        let e = FileEntry { kind: 0, path_len: 0, link_len: 0, mode: 0, size: 0, changed: 0, start: 0 }
+        let ok = file_entry(b[0..size], 0, mut e)
+        if ok { read += 1 }
+        assert !ok || (e.start == 32 && e.start + e.path_len.to_u64() + e.link_len.to_u64() <= size && e.path_len > 0)
+    }
+    assert read <= 40
+}
+
+test "file pieces grow on a quick network and give way when answers wait" {
+    let f = Flow.start()
+    assert f.ask() && f.ask() && !f.ask()
+    for _ in 0..2_000u64 {
+        f.answer(5_000)
+        assert f.ask()
+        while f.ask() {}
+        assert f.waiting == f.window && f.window <= 32
+    }
+    assert f.window == 32
+    for _ in 0..6u64 { f.answer(80_000) }
+    assert f.window == 1
+    f.answer(5_000)
+    assert f.window == 2
+}
+
+test "file messages have a limited size in both directions" {
+    assert length_ok(FILE_GET, true, 16) && length_ok(FILE_GET, false, 16) && !length_ok(FILE_GET, true, 17)
+    assert length_ok(FILE_PART, true, 65_552) && !length_ok(FILE_PART, false, 65_553) && !length_ok(FILE_PART, true, 15)
 }

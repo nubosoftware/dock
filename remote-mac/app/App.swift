@@ -74,6 +74,10 @@ final class Model: ObservableObject {
     /// Copy and paste, both as the viewer and as the host. Fixed while either is in use.
     @Published var shareClipboard = UserDefaults.standard.object(forKey: "clipboard") as? Bool ?? true { didSet { UserDefaults.standard.set(shareClipboard, forKey: "clipboard") } }
     @Published var clipNote = ""
+    /// Files being copied, on the way in or out.
+    @Published var fileProgress: String?
+    private weak var shownViewer: Viewer?
+    func stopFiles() { host?.stopFiles(); shownViewer?.stopFiles() }
     var clipboardFixed: Bool { sharing || connector != nil }
     /// Opens at login and stays awake on power, so that this Mac can be reached when nobody is there.
     @Published var unattended = UserDefaults.standard.bool(forKey: "unattended")
@@ -187,6 +191,7 @@ final class Model: ObservableObject {
         var o = Host.Options(identity: trust.identity, trusted: { trust.viewer($0)?.name }, port: sharingPort, allowControl: allowControl)
         o.clipboard = shareClipboard ? .general : nil
         let h = Host(o)
+        h.onFiles = { [weak self] s in DispatchQueue.main.async { self?.fileProgress = s } }
         h.onClipSkip = { [weak self] s in DispatchQueue.main.async { self?.clipNote = s } }
         h.onStatus = { [weak self] s in DispatchQueue.main.async { self?.hostStatus = s } }
         h.onOpen = { [weak self, weak h] port in
@@ -362,6 +367,7 @@ final class Model: ObservableObject {
         c.prepare = { [weak self] v in
             v.board = board
             if let old = shown?.viewer { v.clipSeen = old.lastClipSeen() }
+            v.onFiles = { [weak v] s in DispatchQueue.main.async { if let self, let v, self.shownViewer === v { self.fileProgress = s; self.window?.subtitle = s ?? self.route } } }
             v.onClipSkip = { s in DispatchQueue.main.async { self?.clipSkipped(s) } }
             view = RemoteView(viewer: v)
         }
@@ -397,6 +403,7 @@ final class Model: ObservableObject {
         w.title = name
         w.subtitle = route.rawValue
         self.route = route.rawValue
+        shownViewer = view.viewer
         w.contentView = view
         let c = WindowCloser(closed: { [weak self] in self?.connector?.cancel() }, focused: { [weak view] in view?.viewer.focus(true) }, blurred: { [weak view] in view?.releaseAll(); view?.viewer.focus(false) })
         w.delegate = c
@@ -463,9 +470,10 @@ struct MainView: View {
             Section("Copy and paste") {
                 Toggle(isOn: $m.shareClipboard) {
                     Text("Share the clipboard")
-                    Text("Text and pictures copied on one Mac can be pasted on the other during a session with control. To change it, stop sharing and close the remote window.").font(.callout).foregroundStyle(.secondary)
+                    Text("Text, pictures and files copied on one Mac can be pasted on the other during a session with control. To change it, stop sharing and close the remote window.").font(.callout).foregroundStyle(.secondary)
                 }.disabled(m.clipboardFixed)
                 if m.shareClipboard, let why = clipboardProblem() { Text(why).foregroundStyle(.red) }
+                if let p = m.fileProgress { HStack { Text(p).monospacedDigit(); Spacer(); Button("Stop") { m.stopFiles() } } }
                 if !m.clipNote.isEmpty { Text(m.clipNote).foregroundStyle(.secondary) }
             }
             Section("My Macs") {
@@ -653,6 +661,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if model.sharing && !NSApp.windows.contains(where: { $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized) }) { NSApp.setActivationPolicy(.accessory) }
     }
 
+    func applicationWillTerminate(_ n: Notification) { FileFetch.quit() }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { !model.sharing }
     func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows v: Bool) -> Bool { if !v { show() }; return true }
 }

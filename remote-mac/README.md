@@ -38,13 +38,14 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Unattended access opens the app at login (`SMAppService`), holds a power assertion while sharing on power, and keeps running from the menu bar when the window is closed. The display is woken and kept on during a session.
 - Both sides ping every 2 seconds and give up after 10 seconds of silence. The viewer then connects again by itself, first directly and then through the relay, until its window is closed. A host that ends a session on purpose says why, and the viewer does not come back.
 - Copy and paste goes both ways as text, RTF, HTML and PNG, only in a session with control. The viewer sends only while its remote window has the focus. The host never sends what was copied before the session, and marks from password managers (nspasteboard.org) are respected. What arrives is kept from Universal Clipboard.
+- Copied files and folders (`Files.swift`): only a list is sent and promised on the other clipboard. Up to 25 MB then come at once, larger ones when somebody pastes, and that program waits for them. The receiver asks for each piece and slows down when answers begin to wait, so that the picture stays smooth. Paths are checked in the core, links are made last, and only listed files are given out. Received files are marked as downloaded, as with AirDrop.
 - Pairing while away, for Macs of the same account (`Approval.swift`, `Relay.swift`): with the usual code through the relay, or approved by a Mac that the host already trusts, by typing a six-digit code. The checks that make this safe against a hacked server are numbered in the backend's `PROTOCOL.md` and in the code. The host stores who approved a viewer, so that removing one can also remove all it approved.
 - One viewer at a time. A new viewer with the code takes over.
 
 ## Limits
 
 - Prototype: no outside security review. The keys and trusted Macs are one item in the login keychain. Other programs of the same user cannot read it but can overwrite it, and so replace this Mac's key and trusted list. Closing that gap needs an Apple Developer ID.
-- Main display only. No sound or file transfer. Copy and paste leaves out files, and anything over 8 MB.
+- Main display only. No sound. Copy and paste leaves out text and pictures over 8 MB, and more than 20,000 files at once. Files lose Finder tags and other extended attributes.
 - After a restart nothing is reachable until somebody logs in there, and with FileVault also unlocks the disk. The lock screen has not been tried. If the app crashes, it starts again only at the next login.
 - Network.framework has no public option to be the TLS server on an outgoing connection, which is why the relay needs the local bridge. Pairing works only when the Macs reach each other directly.
 - `build.sh` signs with the self-signed certificate "Blood Remote Dev" from the login keychain (or `SIGN_CERT`), so that permissions outlast a new build. Without it, macOS asks again after each build. The app is not notarized, so macOS blocks it on another Mac until it is allowed there.

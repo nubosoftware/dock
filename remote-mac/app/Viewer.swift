@@ -22,6 +22,8 @@ final class Viewer {
     /// Set before connecting. Nil when copy and paste is off.
     var board: NSPasteboard?
     var onClipSkip: (String) -> Void = { _ in }
+    var onFiles: (String?) -> Void = { _ in }
+    func stopFiles() { queue.async { self.clipboard?.stopFiles("Copying the files was stopped.") } }
     /// The last change of the clipboard that the viewer before this one looked at, so that coming back does not send an old copy.
     var clipSeen = -1
     /// Input that waits until a copy is sent, so that a paste does not come first.
@@ -49,6 +51,7 @@ final class Viewer {
                 self.beat?.cancel(); self.beat = nil
                 self.clipTimer?.cancel(); self.clipTimer = nil
                 if let c = self.clipboard { self.clipSeen = max(self.clipSeen, c.seen) }
+                self.clipboard?.stopFiles("The connection ended before the files were copied.")
                 self.clipboard = nil; self.heldBack = nil
                 if let d = self.decoder { VTDecompressionSessionInvalidate(d) }
                 self.decoder = nil
@@ -74,11 +77,12 @@ final class Viewer {
         guard let board else { return }
         let c = Clipboard(queue: queue, board: board, seen: clipSeen) { [weak p] kind, flags, id, body in p?.send(kind: kind, flags: flags, id: id, body: body) }
         c.onSkip = { [weak self] in self?.onClipSkip($0) }
+        c.onProgress = { [weak self] in self?.onFiles($0) }
         c.onIdle = { [weak self] in self?.letGo() }
         clipboard = c
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.25, repeating: .milliseconds(250), leeway: .milliseconds(50))
-        t.setEventHandler { [weak self] in self?.checkClipboard() }
+        t.setEventHandler { [weak self] in self?.checkClipboard(); self?.clipboard?.tick() }
         t.resume()
         clipTimer = t
     }
@@ -158,6 +162,8 @@ final class Viewer {
             }
         case Int(MSG_CLIP): clipboard?.receive(h, body)
         case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
+        case Int(MSG_FILE_GET): clipboard?.asked(h, body)
+        case Int(MSG_FILE_PART): clipboard?.part(h, body)
         case Int(MSG_SHAPE): if let (image, s) = readShape(body) { onShape(image, s) }
         default: break
         }

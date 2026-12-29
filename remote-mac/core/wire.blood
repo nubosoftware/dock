@@ -6,7 +6,7 @@ namespace rd
 
 pub const HEADER: u64 = 24
 pub const INPUT: u64 = 32
-priv const MAGIC_VERSION: u32 = 0x0003_5244
+priv const MAGIC_VERSION: u32 = 0x0004_5244
 pub const MAX_FRAME: u32 = 16_777_216
 
 /// Host to viewer.
@@ -24,6 +24,10 @@ pub const PING: u32 = 9
 /// Flags: bit 0 on the first piece, bit 1 on the last.
 pub const CLIP: u32 = 11
 pub const CLIP_ACK: u32 = 12
+/// Both ways, for copied files. The header's `id` names the copy that listed them. Asking: `u32` entry, `u32` length, `u64` offset.
+/// The answer: `u32` entry, `u32` status (0 is good), `u64` offset, then exactly the bytes that were asked for.
+pub const FILE_GET: u32 = 13
+pub const FILE_PART: u32 = 14
 /// Host to viewer, before the host ends a session on purpose. The body is one of the reasons below.
 pub const BYE: u32 = 10
 /// Both ways, and only on a pairing connection.
@@ -63,6 +67,8 @@ pub const SCROLL: u32 = 6
 priv fn length_ok(kind: u32, from_viewer: bool, len: u32) -> bool {
     if kind == PAIR { return len > 67 && len <= 67 + MAX_NAME }
     if kind == PING || kind == CLIP_ACK { return len == 0 }
+    if kind == FILE_GET { return len == 16 }
+    if kind == FILE_PART { return len >= 16 && len <= 16 + CLIP_PIECE }
     if kind == CLIP { return len > 0 && len <= CLIP_PIECE }
     if from_viewer {
         return (kind == ACK && len == 0) || (kind == EVENT && len == 32) || (kind == KEY_REQUEST && len == 0)
@@ -269,7 +275,7 @@ pub const CLIP_PIECE: u32 = 65_536
 pub const MAX_CLIP: u32 = 8_388_608
 
 /// One form of what was copied. A copy is a row of these: `u32` form, `u32` length, then the bytes.
-/// Forms: 1 text in UTF-8, 2 RTF, 3 HTML, 4 PNG.
+/// Forms: 1 text in UTF-8, 2 RTF, 3 HTML, 4 PNG, 5 a list of files.
 @repr(C) @derive(Copy)
 pub struct ClipForm {
     pub form: u32
@@ -283,7 +289,61 @@ pub fn clip_form(src: [u8], at: u64, mut f: ClipForm) -> bool {
     if at > src.len() || src.len() - at < 8 { return false }
     let form = std.bytes.load_u32_le(src, at)
     let len = std.bytes.load_u32_le(src, at + 4)
-    if form < 1 || form > 4 || len.to_u64() > src.len() - at - 8 { return false }
+    if form < 1 || form > 5 || len.to_u64() > src.len() - at - 8 { return false }
     f = ClipForm { form: form, len: len, start: at + 8 }
     true
+}
+
+/// One entry of a list of files: `u32` kind, `u32` path length, `u32` link length, `u32` mode, `u64` size, `u64` time changed, path, link.
+/// Kinds: 1 file, 2 folder, 3 symbolic link. Mode bit 0: may be run. A folder comes before what is in it.
+@repr(C) @derive(Copy)
+pub struct FileEntry {
+    pub kind: u32
+    pub path_len: u32
+    pub link_len: u32
+    pub mode: u32
+    pub size: u64
+    pub changed: u64
+    /// Where the path starts. The link follows it, and then the next entry.
+    pub start: u64
+}
+
+priv const ENTRY: u64 = 32
+/// A petabyte, so that sums cannot overflow.
+priv const MAX_FILE: u64 = 1_125_899_906_842_624
+
+/// Reads the entry at `at`. False at the end and for anything malformed, also a path that could lead out of the folder it is put in.
+pub fn file_entry(src: [u8], at: u64, mut e: FileEntry) -> bool {
+    if at > src.len() || src.len() - at < ENTRY { return false }
+    let kind = std.bytes.load_u32_le(src, at)
+    let path_len = std.bytes.load_u32_le(src, at + 4)
+    let link_len = std.bytes.load_u32_le(src, at + 8)
+    let mode = std.bytes.load_u32_le(src, at + 12)
+    let size = std.bytes.load_u64_le(src, at + 16)
+    if kind < 1 || kind > 3 || path_len < 1 || path_len > 1_024 || link_len > 1_024 || mode > 1 || size > MAX_FILE { return false }
+    if (kind == 3) != (link_len > 0) || (kind != 1 && size != 0) { return false }
+    let start = at + ENTRY
+    if path_len.to_u64() + link_len.to_u64() > src.len() - start { return false }
+    if !path_ok(src[start..start + path_len.to_u64()]) { return false }
+    e = FileEntry { kind: kind, path_len: path_len, link_len: link_len, mode: mode, size: size, changed: std.bytes.load_u64_le(src, at + 24), start: start }
+    true
+}
+
+/// Names joined by slashes, none of them empty, `.` or `..`, or longer than 255 bytes.
+fn path_ok(p: [u8]) -> bool {
+    let size: u64 = 0
+    let dots: u64 = 0
+    for i in 0..p.len() {
+        let c = p[i]
+        if c == 0 { return false }
+        if c == 47 {
+            if size == 0 || size > 255 || (size == dots && size <= 2) { return false }
+            size = 0
+            dots = 0
+        } else {
+            size += 1
+            if c == 46 { dots += 1 }
+        }
+    }
+    size > 0 && size <= 255 && !(size == dots && size <= 2)
 }
