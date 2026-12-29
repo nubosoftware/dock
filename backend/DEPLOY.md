@@ -47,17 +47,26 @@ Check from any computer:
 
 ## 6. Connect the apps
 
-On each computer, sign out, set the server to `https://remote.example.com` and sign in again. Pairing between computers is kept, because it does not depend on the server.
+On each Mac:
 
-To test the relay, put the computers on different networks, for example one on a phone's hotspot. The app shows "Relay", and `docker compose logs relay` shows a `session.ended` line after disconnecting.
+1. If it is signed in to another server, open **Advanced** and click **Sign Out**.
+2. Set **Server** to `https://remote.example.com`. It is under **Advanced**, or on the sign-in screen of a new installation.
+3. Sign in with the same account on every Mac. The address must be in `ALLOWED_USERS`.
+4. On the Mac to be controlled, turn on **Can control this Mac** next to the other one. Switches that are already on stay on, because each Mac keeps its own list.
+
+To build an app that already knows the server, run `SERVER=https://remote.example.com ./build.sh` in `remote-mac/`.
+
+To test the relay, put the Macs on different networks, for example one on a phone's hotspot, and click **Connect**. The viewer shows "(Relay)" next to the name, and `docker compose logs relay` shows a `session.ended` line after disconnecting.
 
 ## Update
 
-Copy the files again as in step 3, then on the server:
+1. [Back up](#back-up) first: a new version may change the database, and an older version cannot open it afterwards.
+2. Copy the files again as in step 3. Your `.env` on the server is kept.
+3. On the server, in `remote-backend`:
 
-    docker compose up -d --build
+       docker compose up -d --build
 
-This ends running connections. Back up first: a new version may change the database, and an older version cannot open it afterwards.
+This ends running connections. **Update the server before the apps.** A newer app says so if the server is too old for asking and showing access.
 
 ## Back up
 
@@ -67,7 +76,7 @@ The `data` volume holds the database and the ticket signing key. Keep copies pri
     docker compose cp control:/data ./backup-$(date +%F)
     docker compose start control
 
-Never run `docker compose down -v`: `-v` deletes the data. Without a backup, everyone would have to sign in again and organizations would have to be created again. Pairing would be kept.
+Never run `docker compose down -v`: `-v` deletes the data. Without a backup, everyone would have to sign in again and organizations would have to be created again. Which Macs may control which is kept, because each Mac stores that itself.
 
 ## If something is wrong
 
@@ -76,8 +85,9 @@ Never run `docker compose down -v`: `-v` deletes the data. Without a backup, eve
 | No HTTPS, or a certificate error | `docker compose logs caddy`. Usually the domain does not point here yet, or port 80 or 443 is closed |
 | `redirect_uri_mismatch` | The address in step 2 must match exactly |
 | "No access to this server" | Add the ID shown on that page to `ALLOWED_USERS`, then `docker compose up -d` |
-| Computers are online but do not connect | Port 7443 must be open. See `docker compose logs relay` |
-| The app is not "Connected" | `docker compose logs control`. The server address in the app must be exactly `https://` and the domain |
+| "The server has to be updated…" in the app | Follow [Update](#update) |
+| Macs are online but do not connect | Port 7443 must be open. See `docker compose logs relay` |
+| The app says "Not connected to the server" | `docker compose logs control`. The server address in the app must be exactly `https://` and the domain |
 
 ## Tested so far
 
