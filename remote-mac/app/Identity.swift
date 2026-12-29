@@ -19,6 +19,12 @@ func deviceID(_ publicKey: Data) -> String {
 }
 func pointFromSPKI(_ d: Data) -> Data? { d.count == 91 && d.starts(with: spkiPrefix) ? Data(d.dropFirst(26)) : nil }
 
+/// A short form of the key, to compare on two screens: 64 bits of the same hash as the device ID.
+func shortKey(_ publicKey: Data) -> String {
+    let h = SHA256.hash(data: spkiPrefix + publicKey).prefix(8).map { String(format: "%02X", $0) }
+    return stride(from: 0, to: 8, by: 2).map { h[$0] + h[$0 + 1] }.joined(separator: " ")
+}
+
 /// A name from another computer, made safe to show.
 func cleanName(_ s: String) -> String {
     let shown = s.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) && !($0.properties.generalCategory == .format) }
@@ -72,9 +78,11 @@ struct Device: Codable, Identifiable, Hashable {
     /// Where a Mac that this one controls was last reached.
     var address: String?
     var port: UInt16?
-    /// For a viewer that another one approved: the device ID of that one, then of the one that approved it, and so on.
-    /// The whole row is kept, so that it is still known after one in the middle is removed. Nil when paired with a code.
-    var vouchedBy: [String]?
+    /// When this Mac last connected to it.
+    var used: Date?
+    /// Whether that Mac allows this one, as last heard. Nil when it was paired by an older version.
+    var allows: Bool?
+    var isUsed: Bool { used != nil || address != nil }
     var id: String { deviceID(key) }
     var spki: Data { spkiPrefix + key }
 }
@@ -87,8 +95,6 @@ struct Saved: Codable {
     var viewers: [Device] = []
     /// Macs that this one may control.
     var hosts: [Device] = []
-    /// Approvals that were used, until they run out, so that none works twice.
-    var usedApprovals: [String: UInt64]?
 }
 
 protocol Vault { func load() throws -> Data?; func save(_ d: Data) throws }
@@ -96,7 +102,7 @@ protocol Vault { func load() throws -> Data?; func save(_ d: Data) throws }
 /// One item in the login keychain. macOS lets only this app read it, also after an update signed with the same certificate.
 ///
 /// Limit: another program of the same user can overwrite the item, though not read it. That gives this Mac a new
-/// key, so every paired Mac refuses it, but the program could then list a viewer of its own. Preventing this needs
+/// key, so every other Mac refuses it, but the program could then list a viewer of its own. Preventing this needs
 /// the data protection keychain, which needs an Apple Developer ID.
 struct KeychainVault: Vault {
     private let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "local.blood-remote", kSecAttrAccount: "device"]
@@ -105,7 +111,7 @@ struct KeychainVault: Vault {
         var out: CFTypeRef?
         let r = SecItemCopyMatching(item.merging([kSecReturnData: true]) { $1 } as CFDictionary, &out)
         if r == errSecItemNotFound { return nil }
-        // Never make a new key instead: every paired Mac would have to pair again.
+        // Never make a new key instead: every other Mac would have to allow this one again.
         guard r == errSecSuccess, let d = out as? Data else { throw Failure("The device key in the keychain cannot be read: \(text(r))") }
         return d
     }
@@ -134,6 +140,13 @@ final class Trust {
             saved = s
             try vault.save(JSONEncoder().encode(s))
         }
+    }
+
+    /// Starts over with a new key and nobody trusted, after this Mac was removed from an account.
+    static func renewed(vault: Vault) throws -> Trust {
+        let (s, _) = try make()
+        try vault.save(JSONEncoder().encode(s))
+        return try Trust(vault: vault)
     }
 
     private static let kind: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256]
@@ -178,46 +191,25 @@ final class Trust {
     func viewer(_ key: Data) -> Device? { read { $0.viewers.first { $0.key == key } } }
     func add(viewer d: Device) throws { try change { $0.viewers.removeAll { $0.key == d.key }; $0.viewers.append(d) } }
     func add(host d: Device) throws { try change { $0.hosts.removeAll { $0.key == d.key }; $0.hosts.append(d) } }
-    /// Whether this viewer approved others that are still here, directly or indirectly.
-    func approved(by id: String) -> [Device] { viewers.filter { $0.vouchedBy?.contains(id) == true } }
-    /// Returns the keys that were removed.
-    @discardableResult func removeViewer(_ key: Data, withApproved: Bool = false) throws -> [Data] {
-        let id = deviceID(key)
-        var gone: [Data] = []
-        try change { s in
-            let out = { (d: Device) in d.key == key || (withApproved && d.vouchedBy?.contains(id) == true) }
-            gone = s.viewers.filter(out).map(\.key)
-            s.viewers.removeAll(where: out)
+    func removeViewer(_ key: Data) throws { try change { $0.viewers.removeAll { $0.key == key } } }
+    /// The Macs that allow this one, as last heard, so that they can be reached on this network without the server. One that was
+    /// used keeps its name and stays known when it no longer allows this one, so that a false one under its name stands out.
+    func heard(hosts now: [Device]) {
+        let old = hosts, allowing = Set(now.map(\.key))
+        var next = old.filter { $0.isUsed || allowing.contains($0.key) }.map { d -> Device in
+            var d = d
+            d.allows = allowing.contains(d.key)
+            if !d.isUsed, let n = now.first(where: { $0.key == d.key }) { d.name = n.name }
+            return d
         }
-        return gone
+        next += now.filter { n in !old.contains { $0.key == n.key } }
+        if next != old { try? change { $0.hosts = next } }
     }
-    /// Adds the viewer that a signed statement names, if a viewer in this list signed it. Throws a `Refusal` with the reason.
-    func approve(_ jws: String, now: UInt64) throws -> (new: Device, approver: String) {
-        var out: (Device, String)?
-        try change { s in
-            guard let (v, key) = Statement.read(jws, host: identity.id, now: now, approver: { id in s.viewers.first { $0.id == id }?.key }) else { throw Refusal(code: "bad_statement") }
-            var used = (s.usedApprovals ?? [:]).filter { $0.value > now }
-            guard used[v.jti] == nil else { throw Refusal(code: "bad_statement") }
-            used[v.jti] = v.exp
-            s.usedApprovals = used
-            let by = s.viewers.first { $0.id == v.iss }!
-            if let old = s.viewers.first(where: { $0.key == key }) {
-                // Already trusted, perhaps with a code. That must not start to depend on the approver.
-                out = (old, by.name)
-            } else {
-                let d = Device(key: key, name: cleanName(v.name), vouchedBy: [by.id] + (by.vouchedBy ?? []))
-                s.viewers.append(d)
-                out = (d, by.name)
-            }
-        }
-        return (out!.0, out!.1)
-    }
-    /// Takes effect even if it cannot be saved. The service repeats the list at each connection. Returns the keys that were removed.
-    /// For those also in `withApproved`, everything they approved goes too.
-    func revoke(_ ids: [String], withApproved: [String] = []) -> [Data] {
+    func used(_ key: Data) { try? change { s in for i in s.hosts.indices where s.hosts[i].key == key { s.hosts[i].used = Date() } } }
+    func revoke(_ ids: [String]) -> [Data] {
         lock.lock(); defer { lock.unlock() }
-        let gone = Set(ids), roots = Set(withApproved).intersection(gone), old = saved
-        saved.viewers.removeAll { gone.contains($0.id) || !roots.isDisjoint(with: $0.vouchedBy ?? []) }
+        let gone = Set(ids), old = saved
+        saved.viewers.removeAll { gone.contains($0.id) }
         saved.hosts.removeAll { gone.contains($0.id) }
         let left = Set((saved.viewers + saved.hosts).map(\.key))
         var keys = (old.viewers + old.hosts).map(\.key).filter { !left.contains($0) }
@@ -226,7 +218,6 @@ final class Trust {
         if !keys.isEmpty, let d = try? JSONEncoder().encode(saved) { try? vault.save(d) }
         return keys
     }
-    func removeHost(_ key: Data) throws { try change { $0.hosts.removeAll { $0.key == key } } }
 }
 
 /// The key in the other side's certificate.

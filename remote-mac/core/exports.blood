@@ -54,15 +54,6 @@ pub fn tracker_viewer_moved(mut t: rd.Tracker, x: u32, y: u32, now_us: u64) { t.
 @export("rd_tracker_observe")
 pub fn tracker_observe(mut t: rd.Tracker, x: u32, y: u32, visible: u32, now_us: u64) -> u32 { flag(t.observe(x, y, visible != 0, now_us)) }
 
-@export("rd_parse_pair")
-pub fn parse_pair(src: [u8], mut p: rd.Pair) -> u32 { flag(rd.parse_pair(src, mut p)) }
-
-@export("rd_invite_start")
-pub fn invite_start(mut i: rd.Invite, now_us: u64) { i = rd.Invite.start(now_us) }
-
-@export("rd_invite_take")
-pub fn invite_take(mut i: rd.Invite, now_us: u64) -> u32 { flag(i.take(now_us)) }
-
 @export("rd_retry_start")
 pub fn retry_start(mut r: rd.Retry) { r = rd.Retry.start() }
 
@@ -95,12 +86,6 @@ pub fn clip_start(mut c: rd.ClipIn) { c = rd.ClipIn.start() }
 
 @export("rd_clip_take")
 pub fn clip_take(mut c: rd.ClipIn, id: u32, flags: u32, len: u32) -> u32 { c.take(id, flags, len) }
-
-@export("rd_approval_fresh")
-pub fn approval_fresh(issued: u64, expires: u64, now: u64) -> u32 { flag(rd.approval_fresh(issued, expires, now)) }
-
-@export("rd_approval_code")
-pub fn approval_code(hash: [u8]) -> u32 { rd.approval_code(hash) }
 
 @export("rd_file_entry")
 pub fn file_entry(src: [u8], at: u64, mut e: rd.FileEntry) -> u32 { flag(rd.file_entry(src, at, mut e)) }

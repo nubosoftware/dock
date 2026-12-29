@@ -28,9 +28,11 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>NSDownloadsFolderUsageDescription</key><string>Blood Remote reads files there when you copy them for the other Mac.</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Blood Remote reads files there when you copy them for the other Mac.</string>
 <key>NSNetworkVolumesUsageDescription</key><string>Blood Remote reads files there when you copy them for the other Mac.</string>
-<key>NSBonjourServices</key><array><string>_bloodremote._tcp</string><string>_bloodpair._tcp</string></array>
+<key>NSBonjourServices</key><array><string>_bloodremote._tcp</string></array>
 </dict></plist>
 P
+# The server that the app signs in to, so that nobody has to type it: SERVER=https://remote.example.com ./build.sh
+[ -z "${SERVER:-}" ] || plutil -insert BloodRemoteServer -string "$SERVER" "$APP/Contents/Info.plist"
 # macOS ties Screen Recording and Accessibility permission to the signature. With the same certificate each
 # time they outlast a new build. Without it the app is signed for this build only, and they must be given again.
 CERT=${SIGN_CERT:-Blood Remote Dev}

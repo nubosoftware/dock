@@ -35,7 +35,7 @@ var lastPage = ""
 func browser(_ u: URL) { let s = URLSession(configuration: .ephemeral); s.dataTask(with: u) { d, _, _ in DispatchQueue.main.async { lastPage = d.map { String(decoding: $0, as: UTF8.self) } ?? "" } }.resume() }
 final class Mac { let trust: Trust, account: Account; var signedIn: Bool?, revoked: [String] = [], keys: [Data] = []
   init(_ t: Trust? = nil, _ o: String = origin) { trust = try! t ?? Trust(vault: Mem()); account = Account(origin: o, trust: trust)
-    account.onSignedIn = { [unowned self] in signedIn = $0 }; account.onRevoked = { [unowned self] ids, _ in revoked += ids; keys += trust.revoke(ids) } }
+    account.onSignedIn = { [unowned self] in signedIn = $0 }; account.onRevoked = { [unowned self] ids in revoked += ids; keys += trust.revoke(ids) } }
   func signIn() { account.signIn(provider: "google", open: browser); wait(8) { self.account.state == .online || self.account.state == .signedOut } } }
 
 let a = Mac(), b = Mac()
@@ -56,7 +56,7 @@ let host = Host(o); try host.start(); wait(0.3) { false }
 func view(_ m: Mac) -> (Viewer, () -> Int, () -> String?) { let v = Viewer(); var n = 0, why: String?; v.onPicture = { _, _ in n += 1 }; v.onClosed = { why = $0 }
   v.connect(to: .hostPort(host: "127.0.0.1", port: 47141), identity: m.trust.identity, hostKey: a.trust.identity.publicKey); return (v, { n }, { why }) }
 let s1 = view(b); wait(3) { s1.1() > 20 }; ok(s1.1() > 20, "direct session runs")
-a.account.onRevoked = { ids, _ in a.revoked += ids; a.trust.revoke(ids).forEach { a.keys.append($0); host.dismiss($0) } }
+a.account.onRevoked = { ids in a.revoked += ids; a.trust.revoke(ids).forEach { a.keys.append($0); host.dismiss($0) } }
 var revokeError: String? = "none"; a.account.revoke(b.trust.identity.id) { revokeError = $0 }; wait(4) { s1.2() != nil && b.account.state == .signedOut }
 ok(revokeError == nil && a.trust.viewers.isEmpty && s1.2() != nil, "removing it from the account drops the trust and ends the session")
 ok(b.account.state == .signedOut && b.signedIn == false, "the removed Mac: \(b.account.problem)")
@@ -75,7 +75,7 @@ lastPage = ""; browser(URL(string: back + "?code=stolen&state=wrong")!); wait(1)
 wait(3) { e.account.state != .signingIn }; ok(e.account.state == .signedOut, "nobody finishes: \(e.account.problem)")
 url = nil; e.account.signIn(provider: "google") { url = $0 }; wait(2) { url != nil }; e.account.cancelSignIn(); let late = url!; browser(late); wait(1) { false }; ok(e.account.state == .signedOut && e.signedIn == nil, "a cancelled sign-in stays cancelled")
 // Server gone and back
-try a.trust.add(viewer: Device(key: b.trust.identity.publicKey, name: "B")) // paired again by hand
+try a.trust.add(viewer: Device(key: b.trust.identity.publicKey, name: "B")) // allowed again by hand
 server.terminate(); server.waitUntilExit(); wait(4) { a2.account.state == .waiting }; ok(a2.account.state == .waiting, "server gone: \(a2.account.problem)")
 let s2 = view(b); wait(3) { s2.1() > 20 }; ok(s2.1() > 20, "a direct connection works without the server"); s2.0.close()
 server = startServer(); wait(20) { a2.account.state == .signedOut }; ok(a2.account.state == .signedOut, "comes back by itself; the server forgot it: \(a2.account.problem)")

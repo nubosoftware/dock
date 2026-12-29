@@ -1,4 +1,4 @@
-// Pairing, trust and refusals over 127.0.0.1. Keys are throwaway: nothing touches the keychain.
+// Trust and refusals over 127.0.0.1. Keys are throwaway: nothing touches the keychain.
 import AppKit
 import CryptoKit
 import Network
@@ -30,22 +30,12 @@ func view(_ t: Trust, _ key: Data, _ secs: Double = 15) -> (connected: Bool, fra
   v.connect(to: at(47131), identity: t.identity, hostKey: key); wait(secs) { why != nil || n > 30 }
   return (c, n, why, v)
 }
-var r = view(viewT, hostT.identity.publicKey); ok(!r.connected && r.frames == 0 && r.why != nil, "not paired: \(r.why ?? "-")")
+var r = view(viewT, hostT.identity.publicKey); ok(!r.connected && r.frames == 0 && r.why != nil, "not allowed: \(r.why ?? "-")")
 
-// pairing
-func pairOnce(_ code: String, _ t: Trust, port: UInt16 = 47132) -> Result<Device, Error>? { var out: Result<Device, Error>?; pair(with: at(port), code: PairingCode.normalize(code)!, trust: t) { out = $0 }; wait(12) { out != nil }; return out }
-func text(_ r: Result<Device, Error>?) -> String { switch r { case .success(let d)?: return "paired with \(d.name), \(d.address ?? "-"):\(d.port ?? 0)"; case .failure(let e)?: return e.localizedDescription; case nil: return "nothing" } }
-var hostSide: [Result<Device, Error>?] = []
-let ph = PairingHost(trust: hostT, sharingPort: 47131) { hostSide.append($0) }; try ph.start(port: 47132, loopbackOnly: true); wait(0.3) { false }
-var x = pairOnce(PairingCode.make(), strangerT); ok(hostT.viewers.isEmpty && strangerT.hosts.isEmpty, "wrong code: \(text(x))")
-x = pairOnce(ph.code, hostT); ok(hostT.viewers.isEmpty, "a Mac cannot pair with itself: \(text(x))")
-x = pairOnce(ph.code, viewT); wait(1) { !hostSide.isEmpty }
-ok(hostT.viewers.map(\.key) == [viewT.identity.publicKey] && viewT.hosts.map(\.key) == [hostT.identity.publicKey] && hostSide.count == 1, text(x))
-ok(viewT.hosts.first?.address == "127.0.0.1" && viewT.hosts.first?.port == 47131, "address and port saved")
-x = pairOnce(ph.code, strangerT); ok(hostT.viewers.count == 1 && strangerT.hosts.isEmpty, "a used code does not work again: \(text(x))")
+try hostT.add(viewer: Device(key: viewT.identity.publicKey, name: "V"))
 
 // connecting
-r = view(viewT, hostT.identity.publicKey); ok(r.connected && r.frames > 30, "paired: \(r.frames) frames; host says: \(status)")
+r = view(viewT, hostT.identity.publicKey); ok(r.connected && r.frames > 30, "allowed: \(r.frames) frames; host says: \(status)")
 let live = r.v; var liveWhy: String?; live.onClosed = { liveWhy = $0 }
 r = view(strangerT, hostT.identity.publicKey); ok(!r.connected && r.frames == 0 && liveWhy == nil, "a stranger is refused and does not disturb the session: \(r.why ?? "-")")
 r = view(viewT, strangerT.identity.publicKey); ok(!r.connected && r.frames == 0, "the wrong host is refused: \(r.why ?? "-")")
@@ -58,7 +48,6 @@ func raw(_ p: NWParameters) -> Int { let c = NWConnection(to: at(47131), using: 
   c.stateUpdateHandler = { if case .ready = $0 { more() }; if case .waiting = $0 { over = true }; if case .failed = $0 { over = true } }; c.start(queue: .main); wait(1.5) { over }; c.cancel(); return got }
 ok(raw(.tcp) == 0, "no encryption: no data")
 let anon = NWProtocolTLS.Options(); sec_protocol_options_set_verify_block(anon.securityProtocolOptions, { _, _, d in d(true) }, .global()); ok(raw(NWParameters(tls: anon)) == 0, "TLS without a device key: no data")
-ok(raw(secureParameters(code: PairingCode.normalize(ph.code)!)) == 0, "a pairing code on the sharing port: no data")
 // storage
 hv.broken = true; ok((try? hostT.add(viewer: Device(key: strangerT.identity.publicKey, name: "x"))) == nil && hostT.viewers.isEmpty, "not trusted when it could not be saved"); hv.broken = false
 let junk = Mem(); junk.d = Data("junk".utf8); ok((try? Trust(vault: junk)) == nil && junk.d == Data("junk".utf8), "damaged storage is reported, not replaced")
@@ -69,4 +58,8 @@ let q = DispatchQueue(label: "d"); var p1: UInt16 = 0, p2: UInt16 = 0
 let d1 = Door(queue: q, port: 47133, service: nil, refused: "") { trustedParameters(hostT.identity) { _ in false } }, d2 = Door(queue: q, port: 47133, service: nil, refused: "") { trustedParameters(hostT.identity) { _ in false } }
 d1.onOpen = { p1 = $0 }; d2.onOpen = { p2 = $0 }; try d1.open(); wait(1) { p1 != 0 }; try d2.open(); wait(2) { p2 != 0 }
 ok(p1 == 47133 && p2 != 0 && p2 != 47133, "ports \(p1), then \(p2) when taken"); q.sync { d1.close(); d2.close() }
+// a new key
+let nv = Mem(), n1 = try Trust(vault: nv); try n1.add(viewer: Device(key: viewT.identity.publicKey, name: "V")); let n2 = try Trust.renewed(vault: nv), n3 = try Trust(vault: nv)
+ok(n2.identity.id != n1.identity.id && n3.identity.id == n2.identity.id && n3.viewers.isEmpty, "a renewed key is another one, is kept, and trusts nobody")
+ok(shortKey(viewT.identity.publicKey).count == 19 && shortKey(viewT.identity.publicKey) != shortKey(hostT.identity.publicKey), "short key \(shortKey(viewT.identity.publicKey))")
 host.stop(); print(bad == 0 ? "ALL OK" : "\(bad) FAILED"); exit(bad == 0 ? 0 : 1)

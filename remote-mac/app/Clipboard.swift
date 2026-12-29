@@ -200,11 +200,3 @@ func clipboardProblem() -> String? {
     }
     return nil
 }
-
-/// For the pairing code: stays on this Mac.
-func copySecret(_ s: String) {
-    let b = NSPasteboard.general
-    b.prepareForNewContents(with: .currentHostOnly)
-    b.setString(s, forType: .string)
-    b.setString("", forType: .init("org.nspasteboard.ConcealedType"))
-}

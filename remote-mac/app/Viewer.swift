@@ -36,7 +36,7 @@ final class Viewer {
     /// Connects only if the other side proves `hostKey`.
     func connect(to endpoint: NWEndpoint, identity: Identity, hostKey: Data) {
         queue.async { [self] in
-            let p = Peer(NWConnection(to: endpoint, using: trustedParameters(identity) { $0 == hostKey }), isHost: false, queue: queue, refused: "That is not the Mac you paired with, or it no longer trusts this one. Pair again if you expected this.")
+            let p = Peer(NWConnection(to: endpoint, using: trustedParameters(identity) { $0 == hostKey }), isHost: false, queue: queue, refused: "That is not the Mac you chose, or it does not allow this one to control it.")
             peer = p
             // In TLS 1.3 this side is ready before the host has decided. The host's first message shows that it agreed.
             p.onMessage = { [weak self] h, b in
@@ -56,7 +56,7 @@ final class Viewer {
                 if let d = self.decoder { VTDecompressionSessionInvalidate(d) }
                 self.decoder = nil
                 self.peer = nil
-                self.onClosed(self.heard || why != "The other Mac disconnected." ? why : "The other Mac refused. It may no longer trust this one. Pair again if you expected this.")
+                self.onClosed(self.heard || why != "The other Mac disconnected." ? why : "The other Mac refused. It may not allow this one to control it any more.")
             }
             p.start()
             rd_alive_start(&alive, nowUs())
@@ -120,7 +120,7 @@ final class Viewer {
         switch Int(reason) {
         case Int(BYE_STOPPED): peer?.close("Sharing was turned off on the other Mac.")
         case Int(BYE_REPLACED): peer?.close("Another Mac connected and took over.")
-        case Int(BYE_REMOVED): peer?.close("The other Mac no longer trusts this one.")
+        case Int(BYE_REMOVED): peer?.close("The other Mac no longer allows this one.")
         case Int(BYE_DISCONNECTED): peer?.close("Someone at the other Mac ended the session.")
         case Int(BYE_CAPTURE): peer?.close("The other Mac cannot show its screen now.")
         default: peer?.close("The other Mac ended the session.")

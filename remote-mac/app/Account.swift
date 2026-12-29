@@ -29,6 +29,12 @@ func serverOrigin(_ text: String) -> String? {
 /// Another computer on the account.
 struct AccountDevice: Identifiable, Hashable {
     let id: String, key: Data, name: String, online: Bool, canHost: Bool, own: Bool
+    /// Whether it lets this Mac control it. Nil from a server that does not know. Only for display: that Mac decides itself.
+    let allowsMe: Bool?
+    /// `ready`, `needs_setup` or `off`.
+    let hostState: String?
+    /// It waits for this Mac's answer, or this Mac for its answer, or it said no.
+    let asksMe: Bool, asked: Bool, declined: Bool
 
     /// Nil unless the ID belongs to the key.
     init?(_ m: [String: Any]) {
@@ -36,6 +42,8 @@ struct AccountDevice: Identifiable, Hashable {
         self.id = id; key = k
         name = cleanName(m["name"] as? String ?? "")
         online = m["online"] as? Bool ?? false; canHost = m["can_host"] as? Bool ?? false; own = m["own"] as? Bool ?? false
+        allowsMe = m["allows_me"] as? Bool; hostState = m["host_state"] as? String
+        asksMe = m["asks_me"] as? Bool ?? false; asked = m["asked"] as? Bool ?? false; declined = m["ask_declined"] as? Bool ?? false
     }
 }
 
@@ -120,9 +128,14 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     /// Why it is not online, in words for the user.
     private(set) var problem = ""
     private(set) var devices: [AccountDevice] = []
+    /// `devices` came from the server on this connection.
+    private(set) var listed = false
     var onChange: () -> Void = {}
-    /// Devices that the account removed. Drop them from the trusted lists, and for the second ones also what they approved.
-    var onRevoked: (_ devices: [String], _ withApproved: [String]) -> Void = { _, _ in }
+    /// Devices that the account removed. Drop them from the trusted lists.
+    var onRevoked: ([String]) -> Void = { _ in }
+    /// The server takes no sign-in with this Mac's key any more: it was removed, or belongs to another user. Gets the provider
+    /// when that came out while signing in.
+    var onKeyRefused: (_ provider: String?) -> Void = { _ in }
     /// Whether this Mac is registered. Kept between launches.
     var onSignedIn: (Bool) -> Void = { _ in }
     /// Session offers and refusals.
@@ -138,7 +151,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     private var socket: URLSessionWebSocketTask?
     private var retry = rd_Retry(), again: DispatchWorkItem?, alive: Timer?, answered = true
     private var next = 0, calls: [Int: (Result<[String: Any], Refusal>) -> Void] = [:]
-    private var listing = false, listAgain = false
+    private var listing = false, listAgain = false, leaving = false
     private var network: NWPathMonitor?, hadNetwork = true, path: [String]?
 
     init(origin: String, trust: Trust) {
@@ -147,7 +160,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         rd_retry_start(&retry)
     }
 
-    private func set(_ s: State, _ why: String = "") { state = s; problem = why; if s != .online { devices = [] }; onChange() }
+    private func set(_ s: State, _ why: String = "") { state = s; problem = why; if s != .online { devices = []; listed = false }; onChange() }
 
     // Signing in
 
@@ -167,9 +180,13 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
                 guard let self, mine == self.attempt else { return }
                 switch r {
                 case .failure(let e): fail(e.localizedDescription)
-                case .success(let code): self.enroll(code, verifier) { why in
+                case .success(let code): self.enroll(code, verifier) { why, code in
                     guard mine == self.attempt else { return }
-                    if let why { return fail(why) }
+                    if let why {
+                        fail(why)
+                        if code == "revoked" || code == "key_in_use" { self.onKeyRefused(provider) }
+                        return
+                    }
                     self.stopCatching()
                     self.onSignedIn(true)
                     self.connect()
@@ -184,7 +201,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     /// The browser may still be reading its page.
     private func stopCatching() { let c = catcher; catcher = nil; DispatchQueue.main.asyncAfter(deadline: .now() + 2) { c?.stop() } }
 
-    private func enroll(_ code: String, _ verifier: String, done: @escaping (String?) -> Void) {
+    private func enroll(_ code: String, _ verifier: String, done: @escaping (_ why: String?, _ code: String?) -> Void) {
         var name = computerName()
         while name.utf16.count > 64 { name.removeLast() }
         var r = URLRequest(url: URL(string: origin + "/v1/devices")!)
@@ -193,13 +210,14 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         do {
             let sig = try trust.identity.sign("rd-enroll-v1\0\(origin)\0\(code)")
             r.httpBody = try JSONSerialization.data(withJSONObject: ["code": code, "code_verifier": verifier, "public_key": base64url(trust.identity.spki), "name": name, "platform": "macos", "can_host": true, "sig": base64url(sig)] as [String: Any])
-        } catch { return done(error.localizedDescription) }
+        } catch { return done(error.localizedDescription, nil) }
         let id = trust.identity.id
         session.dataTask(with: r) { d, response, e in
-            if let e { return done("The server did not answer: \(e.localizedDescription)") }
+            if let e { return done("The server did not answer: \(e.localizedDescription)", nil) }
             let m = d.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
-            if (response as? HTTPURLResponse)?.statusCode == 200, m?["device"] as? String == id { return done(nil) }
-            done(Self.explain(m?["error"] as? String ?? "http \((response as? HTTPURLResponse)?.statusCode ?? 0)"))
+            if (response as? HTTPURLResponse)?.statusCode == 200, m?["device"] as? String == id { return done(nil, nil) }
+            let code = m?["error"] as? String ?? "http \((response as? HTTPURLResponse)?.statusCode ?? 0)"
+            done(Self.explain(code), code)
         }.resume()
     }
 
@@ -232,9 +250,20 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self, weak t] in if let self, let t, self.socket === t, self.state == .connecting { self.ended(t, 0) } }
     }
 
+    /// Takes this Mac out of the lists, without removing it for good, and stops.
+    func signOut(done: @escaping () -> Void) {
+        guard state == .online else { disconnect(); return done() }
+        var over = false
+        leaving = true
+        let end = { [weak self] in if !over { over = true; self?.disconnect(); done() } }
+        call("device.leave") { _ in end() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: end)
+    }
+
     /// Stops until `connect` or `signIn`. Direct connections are not affected.
     func disconnect() {
         attempt += 1
+        leaving = false
         stopCatching()
         again?.cancel(); again = nil
         alive?.invalidate(); alive = nil
@@ -271,12 +300,17 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
         t.cancel()
         alive?.invalidate(); alive = nil
         failCalls()
+        // The server's goodbye after signing out.
+        if leaving { return disconnect() }
         let ms = rd_retry_closed(&retry, UInt32(clamping: code), nowUs(), UInt32.random(in: 0...UInt32.max))
         guard ms > 0 else {
             network?.cancel(); network = nil
             switch code {
             case 4000: return set(.stopped, "Another copy of the app with this Mac's key took over the server connection.")
-            case 4003: onSignedIn(false); return set(.signedOut, "This Mac was removed from the account. Paired Macs can still connect directly.")
+            case 4003:
+                onSignedIn(false)
+                set(.signedOut, "This Mac was removed from the account. Sign in to add it again.")
+                return onKeyRefused(nil)
             default: onSignedIn(false); return set(.signedOut, "The server does not know this Mac. Sign in again.")
             }
         }
@@ -319,7 +353,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
             }
             guard type == "ready", m["device"] as? String == trust.identity.id else { return ended(t, 0) }
             rd_retry_ready(&retry, nowUs())
-            onRevoked(m["revoked"] as? [String] ?? [], m["revoked_with_vouched"] as? [String] ?? [])
+            onRevoked(m["revoked"] as? [String] ?? [])
             set(.online)
             keepAlive(t)
             return list()
@@ -329,7 +363,7 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
             guard let id = m["id"] as? Int, let f = calls.removeValue(forKey: id) else { return }
             f(type == "ok" ? .success(m) : .failure(Refusal(code: m["error"] as? String ?? "internal")))
         case "devices.changed": list()
-        case "device.revoked": if let d = m["device"] as? String { onRevoked([d], m["with_vouched"] as? Bool == true ? [d] : []) }
+        case "device.revoked": if let d = m["device"] as? String { onRevoked([d]) }
         default: onPush(m)
         }
     }
@@ -361,7 +395,8 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
     }
 
     /// Changes that come while a list is on its way cause one more, not many.
-    private func list() {
+    func list() {
+        guard state == .online else { return }
         if listing { listAgain = true; return }
         listing = true
         request("devices.list") { [weak self] r in
@@ -369,13 +404,14 @@ final class Account: NSObject, URLSessionWebSocketDelegate {
             self.listing = false
             if case .success(let m) = r {
                 self.devices = (m["devices"] as? [[String: Any]] ?? []).compactMap(AccountDevice.init).filter { $0.id != self.trust.identity.id }
+                self.listed = true
                 self.onChange()
             }
             if self.listAgain { self.listAgain = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in if self?.state == .online { self?.list() } } }
         }
     }
 
-    func revoke(_ device: String, withApproved: Bool = false, done: @escaping (String?) -> Void) {
-        request("device.revoke", ["device": device, "with_vouched": withApproved]) { r in if case .failure(let e) = r { done(e.localizedDescription) } else { done(nil) } }
+    func revoke(_ device: String, done: @escaping (String?) -> Void) {
+        request("device.revoke", ["device": device]) { r in if case .failure(let e) = r { done(e.localizedDescription) } else { done(nil) } }
     }
 }

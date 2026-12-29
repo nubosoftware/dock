@@ -24,7 +24,7 @@ let hb = NSPasteboard(name: .init("local.blood-remote.test.rh.\(getpid())")), vb
 let files = FileManager.default.temporaryDirectory.appendingPathComponent("blood-relay-\(getpid())"); try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true); FileFetch.folder = files.appendingPathComponent("received")
 final class Mac { let trust = try! Trust(vault: Mem()), account: Account; var door: RelayHost, host: Host?, status = "", ends: ((String) -> Void)?; var connector: Connector?, pushes: [[String: Any]] = []
   init() { account = Account(origin: origin, trust: trust); door = RelayHost(trust: trust); door.host = { [unowned self] in host }
-    account.onRevoked = { [unowned self] ids, w in trust.revoke(ids, withApproved: w).forEach { host?.dismiss($0) } }
+    account.onRevoked = { [unowned self] ids in trust.revoke(ids).forEach { host?.dismiss($0) } }
     account.onPush = { [unowned self] m in pushes.append(m); if m["type"] as? String == "session.offer" { door.offer(m, account: account) } else if m["type"] as? String == "session.rejected" { connector?.rejected(m) } }
     account.signIn(provider: "google") { u in URLSession(configuration: .ephemeral).dataTask(with: u).resume() }; wait(8) { self.account.state == .online || self.account.state == .signedOut } }
   func share(_ p: UInt16) { var o = Host.Options(identity: trust.identity, trusted: { [trust] in trust.viewer($0)?.name }, port: p, loopbackOnly: true, advertise: false, dryRunInput: true)
@@ -71,10 +71,10 @@ wait(2) { h.status.hasPrefix("Ready") }
 t = Try(v, h, at(1)).settle(); ok(t.route == .relay && t.frames > 30, String(format: "direct refused, then relay after %.1f s: ", t.took) + t.text); t.c.cancel()
 t = Try(v, h, .hostPort(host: "192.0.2.1", port: 47100)).settle(); ok(t.route == .relay && t.frames > 30, String(format: "direct never answers, then relay after %.1f s: ", t.took) + t.text)
 h.door.stop(); wait(4) { t.lost > 0 }; wait(12) { t.route == .relay && t.frames > 30 }; ok(t.lost == 1 && t.route == .relay && t.frames > 30, "a broken relay connection is made again: \(t.text)")
-try h.trust.removeViewer(v.trust.identity.publicKey); h.host!.dismiss(v.trust.identity.publicKey); wait(3) { t.why != nil }; ok(t.why != nil && t.why!.contains("no longer trusts"), "removing the viewer ends its relay session: \(t.text)")
+try h.trust.removeViewer(v.trust.identity.publicKey); h.host!.dismiss(v.trust.identity.publicKey); wait(3) { t.why != nil }; ok(t.why != nil && t.why!.contains("no longer allows"), "removing the viewer ends its relay session: \(t.text)")
 try h.trust.add(viewer: Device(key: v.trust.identity.publicKey, name: "V"))
 
-// Pairing sessions and tickets
+// Sessions of older versions, and tickets
 v.pushes = []; v.account.call("connect", ["host": h.trust.identity.id, "purpose": "pair"]) { _ in }; wait(3) { v.pushes.contains { $0["type"] as? String == "session.rejected" } }
 ok(v.pushes.contains { $0["error"] as? String == "not_pairing" }, "a pairing session is refused and never reaches sharing")
 func seat() -> RelaySeat? { var s: RelaySeat?, over = false; v.account.call("connect", ["host": h.trust.identity.id]) { r in if case .success(let m) = r { s = RelaySeat(m, role: "viewer") }; over = true }; wait(3) { over }; return s }

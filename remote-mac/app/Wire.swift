@@ -10,35 +10,6 @@ func nowUs() -> UInt64 {
     UInt64(CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()), timescale: 1_000_000, method: .default).value)
 }
 
-/// A pairing code holds 100 random bits, so recording the traffic and guessing the code is not practical.
-enum PairingCode {
-    static let letters = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
-    static func make() -> String {
-        var random = SystemRandomNumberGenerator()
-        let c = (0..<20).map { _ in letters[Int(random.next(upperBound: UInt32(32)))] }
-        return stride(from: 0, to: 20, by: 5).map { String(c[$0..<$0 + 5]) }.joined(separator: "-")
-    }
-    /// Nil unless it is a whole code. Case, spaces and dashes do not matter.
-    static func normalize(_ s: String) -> String? {
-        let c = s.uppercased().filter { $0 != "-" && !$0.isWhitespace }
-        return c.count == 20 && c.allSatisfy { letters.contains($0) } ? c : nil
-    }
-}
-
-/// Only for pairing: TLS 1.2 with a pre-shared key, from Apple's own TLS library. Both sides prove that they know the code.
-func secureParameters(code: String) -> NWParameters {
-    let tls = NWProtocolTLS.Options()
-    let mac = HMAC<SHA256>.authenticationCode(for: Data("blood-remote v1".utf8), using: SymmetricKey(data: Data(code.utf8)))
-    let key = mac.withUnsafeBytes { DispatchData(bytes: $0) }
-    let identity = Data("blood-remote".utf8).withUnsafeBytes { DispatchData(bytes: $0) }
-    let o = tls.securityProtocolOptions
-    sec_protocol_options_add_pre_shared_key(o, key as __DispatchData, identity as __DispatchData)
-    sec_protocol_options_append_tls_ciphersuite(o, tls_ciphersuite_t(rawValue: UInt16(TLS_PSK_WITH_AES_128_GCM_SHA256))!)
-    sec_protocol_options_set_min_tls_protocol_version(o, .TLSv12)
-    sec_protocol_options_set_max_tls_protocol_version(o, .TLSv12)
-    return parameters(tls)
-}
-
 func parameters(_ tls: NWProtocolTLS.Options) -> NWParameters {
     let tcp = NWProtocolTCP.Options()
     tcp.noDelay = true

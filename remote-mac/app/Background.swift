@@ -68,7 +68,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
             item?.menu?.delegate = self
         }
         let who = model.connectedViewer, text = who.map { "\($0) is connected" } ?? "Sharing, nobody is connected"
-        let asks = !model.requests.isEmpty
+        let asks = model.rows.contains(where: \.asksMe)
         item?.button?.image = NSImage(systemSymbolName: asks ? "questionmark.square" : who == nil ? "rectangle.on.rectangle" : "rectangle.inset.filled.on.rectangle", accessibilityDescription: text)
         item?.button?.toolTip = "Blood Remote: \(text)"
     }
@@ -77,15 +77,13 @@ final class StatusItem: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         func add(_ title: String, _ action: Selector?) { let i = menu.addItem(withTitle: title, action: action, keyEquivalent: ""); i.target = self }
         add(model.hostStatus, nil)
-        for r in model.requests { add("\(r.name) asks for access to \(r.host.name)…", #selector(open)) }
+        for r in model.rows where r.asksMe { add("\(r.name) asks to control this Mac…", #selector(open)) }
         if model.connectedViewer != nil { add("Disconnect", #selector(disconnect)) }
         menu.addItem(.separator())
         add("Open Blood Remote", #selector(open))
-        add("Stop Sharing", #selector(stop))
         add("Quit", #selector(quit))
     }
     @objc private func disconnect() { model.disconnectViewer() }
     @objc private func open() { show() }
-    @objc private func stop() { model.stopSharing(); show() }
     @objc private func quit() { NSApp.terminate(nil) }
 }

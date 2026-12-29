@@ -164,41 +164,6 @@ test "the viewer hears about the host's moves but not its own" {
     assert t.observe(65535, 100, true, now + 480_000)
 }
 
-test "a pairing message needs a port, a whole key and a name" {
-    let b: [u8; 200] = [65u8; 200]
-    let p = Pair { port: 0, name_len: 0 }
-    b[0] = 0x34
-    b[1] = 0x12
-    assert !parse_pair(b[0..80], mut p)
-    b[2] = 4
-    assert parse_pair(b[0..80], mut p)
-    assert p.port == 0x1234 && p.name_len == 13
-    assert parse_pair(b[0..195], mut p)
-    assert !parse_pair(b[0..196], mut p)
-    assert !parse_pair(b[0..67], mut p)
-    assert !parse_pair(b[0..0], mut p)
-}
-
-test "a pairing message has a limited size in both directions" {
-    let b: [u8; 24] = [0u8; 24]
-    let g = blank_header()
-    assert put_header(Header { kind: PAIR, flags: 0, len: 195, id: 0, time_us: 0 }, mut b)
-    assert parse_header(b, true, mut g) && parse_header(b, false, mut g)
-    assert put_header(Header { kind: PAIR, flags: 0, len: 196, id: 0, time_us: 0 }, mut b)
-    assert !parse_header(b, true, mut g) && !parse_header(b, false, mut g)
-    assert put_header(Header { kind: PAIR, flags: 0, len: 67, id: 0, time_us: 0 }, mut b)
-    assert !parse_header(b, true, mut g)
-}
-
-test "a pairing code works once and for ten minutes" {
-    let i = Invite.start(5_000)
-    assert !i.take(4_999)
-    assert i.take(600_004_999)
-    assert !i.take(600_004_999)
-    let late = Invite.start(5_000)
-    assert !late.take(600_005_000)
-}
-
 test "waits before reconnecting stay between 1 and 60 seconds" (seed: u64, mut random: std.Tape) {
     let r = Retry.start()
     for _ in 0..40u64 {
@@ -316,30 +281,6 @@ test "clipboard pieces have a limited size in both directions" {
     assert parse_header(b, true, mut g) && parse_header(b, false, mut g)
     assert put_header(Header { kind: CLIP, flags: 0, len: 65_537, id: 0, time_us: 0 }, mut b)
     assert !parse_header(b, true, mut g) && !parse_header(b, false, mut g)
-}
-
-test "an approval works for ten minutes at most" {
-    assert approval_fresh(1_000, 1_600, 1_000) && approval_fresh(1_000, 1_600, 1_599)
-    assert !approval_fresh(1_000, 1_600, 1_600)
-    assert !approval_fresh(1_000, 1_601, 1_000)
-    assert approval_fresh(1_300, 1_900, 1_000)
-    assert !approval_fresh(1_301, 1_900, 1_000)
-    assert !approval_fresh(1_300, 1_200, 1_000)
-    assert !approval_fresh(0, 0xffff_ffff_ffff_ffff, 0)
-    assert !approval_fresh(0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0)
-}
-
-test "the approval code is the big-endian number modulo a million" {
-    let b: [u8; 8] = [0u8; 8]
-    assert approval_code(b) == 0
-    b[7] = 7
-    assert approval_code(b) == 7
-    b[5] = 1
-    assert approval_code(b) == 65_543
-    for i in 0..8u64 { b[i] = 255 }
-    // 18446744073709551615
-    assert approval_code(b) == 551_615
-    assert approval_code(b[0..7]) == 1_000_000
 }
 
 fn entry_with(path: [u8], mut b: [u8], mut e: FileEntry) -> bool {

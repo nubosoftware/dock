@@ -26,7 +26,7 @@ func measure(_ a: [String]) -> Int32 {
     setvbuf(stdout, nil, _IOLBF, 0)
     // The built-in cursors are empty until the application object exists.
     _ = NSApplication.shared
-    guard let raw = ProcessInfo.processInfo.environment["RD_CODE"], let code = PairingCode.normalize(raw), a.count >= 3, let port = UInt16(a[1]) else { print("bad arguments"); return 2 }
+    guard let code = ProcessInfo.processInfo.environment["RD_CODE"], code.count >= 20, a.count >= 3, let port = UInt16(a[1]) else { print("bad arguments"); return 2 }
     if a[0] == "measure-host", a.count >= 5, let w = Int(a[2]), let h = Int(a[3]), let secs = Double(a[4]) {
         let viewerKey = measuringIdentity(code, "viewer").publicKey
         var o = Host.Options(identity: measuringIdentity(code, "host"), trusted: { $0 == viewerKey ? "The measuring viewer" : nil }, port: port)
