@@ -195,8 +195,9 @@ ${[...this.providers.values()].map((p) => `<button name="provider" value="${esc(
     const now = Math.floor(Date.now() / 1000), old = this.db.device(key.id);
     if (old?.revoked) throw new HttpError(403, "revoked");
     if (old && old.user_id !== c.user) throw new HttpError(409, "key_in_use");
-    if (!old && this.db.devicesOf(c.user).length >= 100) throw new HttpError(403, "too_many_devices");
-    this.db.run(`INSERT INTO devices VALUES (?,?,?,?,?,?,?,?,NULL,0) ON CONFLICT(id) DO UPDATE SET name=excluded.name, platform=excluded.platform, can_host=excluded.can_host`,
+    if ((!old || old.left_at) && this.db.devicesOf(c.user).length >= 100) throw new HttpError(403, "too_many_devices");
+    this.db.run(`INSERT INTO devices (id,user_id,public_key,name,platform,can_host,created,last_seen) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name, platform=excluded.platform, can_host=excluded.can_host, left_at=NULL`,
       key.id, c.user, key.spki, name, b.platform as string, b.can_host ? 1 : 0, now, now);
     this.db.audit(now, "device.enrolled", { user: c.user, device: key.id });
     this.onEnroll(c.user);

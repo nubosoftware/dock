@@ -54,6 +54,7 @@ export class Channel {
         const d = m.type === "auth" && typeof m.device === "string" ? this.db.device(m.device) : undefined;
         if (!d || !verifyEs256(parseKey(d.public_key)!.key, `rd-ws-auth-v1\0${this.cfg.publicUrl}\0${nonce}`, m.sig)) return ws.close(4001, "unauthorized");
         if (d.revoked) return ws.close(4003, "revoked");
+        if (d.left_at) return ws.close(4001, "unauthorized"); // signed out; enrolling again brings it back
         clearTimeout(timer);
         me = d.id;
         const old = this.online.get(me);
@@ -73,6 +74,7 @@ export class Channel {
         const d = this.db.device(me);
         if (!d || d.revoked) return ws.close(4003, "revoked");
         this.send(ws, { ...this.handle(d, m), id, type: "ok" });
+        if (m.type === "device.leave") ws.close(1000, "left");
       } catch (e) {
         if (!(e instanceof Refuse)) console.error("control message failed:", e);
         this.send(ws, { id, type: "error", error: e instanceof Refuse ? e.message : "internal", ...(e instanceof Refuse && e.detail ? { detail: e.detail } : {}) });
@@ -92,6 +94,11 @@ export class Channel {
     switch (m.type) {
       case "devices.list": return { devices: this.visible(d) };
       case "device.revoke": return this.revoke(d, m);
+      case "device.leave": return this.leave(d);
+      case "access.publish": return this.publish(d, m);
+      case "access.ask": return this.ask(d, m);
+      case "access.cancel": return this.cancelAsk(d, m);
+      case "access.decline": return this.decline(d, m);
       case "connect": return this.connect(d, m);
       case "vouch.start": case "vouch.accept": case "vouch.reveal": case "vouch.approve": case "vouch.result": case "vouch.cancel": return this.vouch(d, m);
       case "session.reject": {
@@ -129,12 +136,18 @@ export class Channel {
     const out = new Map<string, { device: Device; own: boolean; orgs: string[] }>();
     for (const x of this.db.devicesOf(d.user_id)) out.set(x.id, { device: x, own: true, orgs: [] });
     for (const o of this.db.orgsOf(d.id, "user")) for (const h of this.policy(o.id).hostsFor(d.id, this.now())) {
-      const x = this.db.device(h);
-      if (!x || x.revoked || !x.can_host || !this.db.joined(o.id, h, "host")) continue;
+      const x = this.db.active(h);
+      if (!x || !x.can_host || !this.db.joined(o.id, h, "host")) continue;
       const e = out.get(h) ?? { device: x, own: x.user_id === d.user_id, orgs: [] };
       e.orgs.push(o.id); out.set(h, e);
     }
-    return [...out.values()].map(({ device: x, own, orgs }) => ({ device: x.id, key: x.public_key, name: x.name, platform: x.platform, can_host: !!x.can_host, online: this.online.has(x.id), last_seen: x.last_seen, own, orgs }));
+    const allowing = this.db.allowing(d.id), requests = this.db.requests(d.id, this.now());
+    return [...out.values()].map(({ device: x, own, orgs }) => ({
+      allows_me: allowing.has(x.id), host_state: own ? x.host_state : null,
+      asks_me: requests.some((r) => r.viewer === x.id && !r.declined),
+      asked: requests.some((r) => r.host === x.id && !r.declined), ask_declined: requests.some((r) => r.host === x.id && !!r.declined),
+      device: x.id, key: x.public_key, name: x.name, platform: x.platform, can_host: !!x.can_host, online: this.online.has(x.id), last_seen: x.last_seen, own, orgs,
+    }));
   }
 
   /** Tells everyone who can see this device to list again. */
@@ -152,8 +165,12 @@ export class Channel {
     const x = typeof m.device === "string" ? this.db.device(m.device) : undefined;
     const vouched = m.with_vouched === true;
     if (!x || x.user_id !== d.user_id || x.revoked) throw new Refuse("not_found");
-    this.db.run("UPDATE devices SET revoked=?, revoked_vouched=? WHERE id=?", this.now(), vouched ? 1 : 0, x.id);
-    this.db.audit(this.now(), "device.revoked", { user: d.user_id, device: d.id, target: x.id });
+    this.db.tx(() => {
+      this.db.run("UPDATE devices SET revoked=?, revoked_vouched=?, host_state=NULL WHERE id=?", this.now(), vouched ? 1 : 0, x.id);
+      this.db.run("DELETE FROM access WHERE host=?1 OR viewer=?1", x.id);
+      this.db.run("DELETE FROM access_requests WHERE host=?1 OR viewer=?1", x.id);
+      this.db.audit(this.now(), "device.revoked", { user: d.user_id, device: d.id, target: x.id });
+    });
     this.presenceChanged(x.id);
     // The user's other computers must drop it from their own trusted lists.
     for (const o of this.db.devicesOf(d.user_id)) this.push(o.id, { type: "device.revoked", device: x.id, with_vouched: vouched });
@@ -161,8 +178,73 @@ export class Channel {
     return {};
   }
 
+  /** Signing out. Unlike revoking, the same key can enroll again. The caller closes the connection. */
+  private leave(d: Device) {
+    const now = this.now();
+    this.db.tx(() => {
+      this.db.run("UPDATE devices SET left_at=?, last_seen=? WHERE id=?", now, now, d.id);
+      // Declined ones stay, so that signing in again is no way around the pause.
+      this.db.run("DELETE FROM access_requests WHERE (host=?1 OR viewer=?1) AND declined IS NULL", d.id);
+      this.db.audit(now, "device.left", { user: d.user_id, device: d.id });
+    });
+    this.online.delete(d.id);
+    this.presenceChanged(d.id);
+    return {};
+  }
+
+  // --- who may control whom: only for display, never checked by `connect` ---
+
+  private publish(d: Device, m: Msg) {
+    const now = this.now(), { state, viewers } = m;
+    if (state !== "ready" && state !== "needs_setup" && state !== "off") throw new Refuse("bad_request");
+    if (!Array.isArray(viewers) || viewers.length > 100 || viewers.some((v) => typeof v !== "string")) throw new Refuse("bad_request");
+    const own = new Set(this.db.devicesOf(d.user_id).map((x) => x.id));
+    const next = new Set((viewers as string[]).filter((v) => v !== d.id && own.has(v))), before = new Set(this.db.viewersOf(d.id));
+    const answered = this.db.requests(d.id, now).filter((r) => r.host === d.id && next.has(r.viewer));
+    const same = d.host_state === state && next.size === before.size && [...next].every((v) => before.has(v));
+    if (same && !answered.length) return {};
+    this.db.tx(() => {
+      this.db.run("UPDATE devices SET host_state=? WHERE id=?", state, d.id);
+      this.db.run("DELETE FROM access WHERE host=?", d.id);
+      for (const v of next) this.db.run("INSERT INTO access VALUES (?,?)", d.id, v);
+      for (const r of answered) this.db.run("DELETE FROM access_requests WHERE host=? AND viewer=?", d.id, r.viewer);
+      this.db.audit(now, "access.published", { user: d.user_id, device: d.id, target: `${state}, ${next.size} allowed` });
+    });
+    for (const x of own) if (x !== d.id) this.push(x, { type: "devices.changed" });
+    return {};
+  }
+
+  private ask(d: Device, m: Msg) {
+    const now = this.now(), h = this.db.active(m.host);
+    if (m.host === d.id) throw new Refuse("bad_request");
+    if (!h || !h.can_host || h.user_id !== d.user_id) throw new Refuse("not_found");
+    if (this.db.requests(d.id, now).some((r) => r.host === h.id && r.declined)) throw new Refuse("rate_limited");
+    this.db.run("INSERT INTO access_requests VALUES (?,?,?,NULL) ON CONFLICT DO UPDATE SET asked=excluded.asked, declined=NULL", h.id, d.id, now);
+    this.db.audit(now, "access.asked", { user: d.user_id, device: d.id, target: h.id });
+    this.requestChanged(h.id, d.id);
+    return {};
+  }
+
+  // Taking back or declining what is no longer waiting is fine: both sides may act at the same moment.
+  private cancelAsk(d: Device, m: Msg) {
+    if (typeof m.host !== "string") throw new Refuse("bad_request");
+    if (this.db.run("DELETE FROM access_requests WHERE host=? AND viewer=? AND declined IS NULL", m.host, d.id)) this.requestChanged(m.host, d.id);
+    return {};
+  }
+
+  private decline(d: Device, m: Msg) {
+    const now = this.now(), viewer = m.device;
+    if (typeof viewer !== "string") throw new Refuse("bad_request");
+    if (!this.db.requests(d.id, now).some((r) => r.host === d.id && r.viewer === viewer && !r.declined)) return {};
+    this.db.run("UPDATE access_requests SET declined=? WHERE host=? AND viewer=?", now, d.id, viewer);
+    this.db.audit(now, "access.declined", { user: d.user_id, device: d.id, target: viewer });
+    this.requestChanged(d.id, viewer);
+    return {};
+  }
+  private requestChanged(host: string, viewer: string) { for (const x of [host, viewer]) this.push(x, { type: "devices.changed" }); }
+
   private connect(d: Device, m: Msg) {
-    const h = typeof m.host === "string" ? this.db.device(m.host) : undefined, now = this.now();
+    const h = this.db.active(m.host), now = this.now();
     const purpose = m.purpose ?? "control";
     if (m.host === d.id || (purpose !== "control" && purpose !== "pair")) throw new Refuse("bad_request");
     let statements: { org: string; statements: string[] }[] = [];
@@ -171,7 +253,7 @@ export class Channel {
       if (c) statements.push({ org: o.id, statements: c });
     }
     // Owning both devices is enough to ask. The host still decides from its own trusted list.
-    if (!h || h.revoked || !h.can_host || (h.user_id !== d.user_id && (purpose === "pair" || !statements.length))) {
+    if (!h || !h.can_host || (h.user_id !== d.user_id && (purpose === "pair" || !statements.length))) {
       this.db.audit(now, "connect.refused", { user: d.user_id, device: d.id, target: h?.id });
       throw new Refuse("not_found");
     }
@@ -193,9 +275,9 @@ export class Channel {
   private vouch(d: Device, m: Msg) {
     const now = this.now();
     if (m.type === "vouch.start") {
-      const h = typeof m.host === "string" ? this.db.device(m.host) : undefined;
+      const h = this.db.active(m.host);
       if (!isToken(m.commit, 43, 43) || m.host === d.id) throw new Refuse("bad_request");
-      if (!h || h.revoked || !h.can_host || h.user_id !== d.user_id) throw new Refuse("not_found");
+      if (!h || !h.can_host || h.user_id !== d.user_id) throw new Refuse("not_found");
       if (!this.online.has(h.id)) throw new Refuse("offline");
       const others = this.db.devicesOf(d.user_id).filter((x) => x.id !== d.id && x.id !== h.id && this.online.has(x.id));
       if (!others.length) throw new Refuse("no_approver");
@@ -205,7 +287,7 @@ export class Channel {
       return { vouch };
     }
     const id = typeof m.vouch === "string" ? m.vouch : "", v = this.vouches.get(id);
-    if (!v || this.db.device(v.device)?.user_id !== d.user_id) throw new Refuse("not_found");
+    if (!v || this.db.active(v.device)?.user_id !== d.user_id) throw new Refuse("not_found");
     const at = (step: VouchFlow["step"], who: string | null) => { if (v.step !== step || who !== d.id) throw new Refuse("not_found"); };
     const finish = (error: string | null) => {
       this.vouches.delete(id);
@@ -287,7 +369,7 @@ export class Channel {
 
   private orgGet(d: Device, m: Msg) {
     const o = this.orgAs(d, m, true);
-    const joins = this.db.all<Join & Device>("SELECT j.role, j.lookup, j.proof, d.* FROM org_joins j JOIN devices d ON d.id=j.device_id WHERE j.org_id=? AND d.revoked IS NULL", o.id);
+    const joins = this.db.all<Join & Device>("SELECT j.role, j.lookup, j.proof, d.* FROM org_joins j JOIN devices d ON d.id=j.device_id WHERE j.org_id=? AND d.revoked IS NULL AND d.left_at IS NULL", o.id);
     return {
       org: o.id, name: o.name, root_key: o.root_key, statements: this.db.statements(o.id).map((s) => s.jws),
       joined: joins.map((j) => ({ device: j.id, key: j.public_key, user: j.user_id, name: j.name, role: j.role, online: this.online.has(j.id), lookup: j.lookup, proof: j.proof })),

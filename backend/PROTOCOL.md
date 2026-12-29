@@ -1,12 +1,12 @@
 # Protocol between the apps and the backend
 
-Draft 3, 2026-12-28. The control service in `src/` implements sign-in, the control channel, statements and tickets. `src/relay.ts` implements the relay. Nothing the apps do is built. The app session should review it; app work is listed under [App requests](#app-requests).
+Draft 4, 2026-12-29. The control service in `src/` implements sign-in, the control channel, statements and tickets. `src/relay.ts` implements the relay. Draft 4 adds `access.*` and `device.leave` for the simpler app, and deprecates pairing codes and `vouch.*`. App work is listed under [App requests](#app-requests).
 
 Decided by the user: personal use first, unattended access, Google/Microsoft sign-in, hosted by us and self-hosted, strict device trust **and** organization admin trust, many-to-many access between users and devices, TCP first and UDP later. The rest is proposed.
 
 ## Rules that must hold
 
-1. **The backend can never grant control.** A host accepts a viewer only because of a key in its own list or a statement signed by an organization admin's device. The backend stores and delivers statements but cannot create them.
+1. **The backend can never grant control.** A host accepts a viewer only because of a key in its own list or a statement signed by an organization admin's device. The backend stores and delivers statements but cannot create them. What it says about access (`allows_me`, `asks_me` and so on) is only for display and for passing on a question. A host never acts on it without a click by someone at the host, and the backend never refuses `connect` because of it.
 2. **The relay never gets keys** and only forwards encrypted bytes.
 3. **The backend can only take away.** It refuses tickets for revoked devices and grants, but its approval alone is never enough.
 
@@ -16,12 +16,29 @@ A host can use either or both of these. A viewer gets in if one of them allows i
 
 | | Personal trust | Organization trust |
 |---|---|---|
-| Who decides | Someone at the host, or a viewer it already trusts | An organization admin |
+| Who decides | Someone at the host | An organization admin |
 | Host stores | Trusted viewer public keys | The organization's root public key |
-| Starts with | Pairing code | Joining the organization, confirmed on the host |
-| Backend hacked | No access | No access |
+| Starts with | A switch on the host, "can control this Mac" | Joining the organization, confirmed on the host |
+| Backend hacked | No access by itself. It could show a false device while someone turns on a switch, see [below](#the-switch-on-the-host) | No access |
 
 Joining an organization gives its admins the power to allow access to that computer, including for themselves. The host must say so before joining, show which organization it belongs to, and allow leaving locally.
+
+### The switch on the host
+
+Both computers are signed in as the same user. Someone at the host turns on "can control this Mac" next to a device. The host then:
+
+1. takes `key` for that device from `devices.list`, only from an entry with `own: true`,
+2. checks that the key hashes to the `device` ID the person clicked,
+3. stores the key in its own trusted list, and
+4. sends `access.publish`, so the other devices can show it.
+
+Turning it off removes the key, ends a running session of that device and publishes again. The viewer pins the host's key in the same way, when the person first connects to it.
+
+**What this trusts the backend with.** The hash proves that key and ID belong together, not whose device it is. A hacked backend could show an attacker's device under a known name, and if someone turns on its switch at that moment, that device gets in. It could also show a false request (`asks_me`) to invite that click, or show a viewer a false host. It still cannot grant anything without the click, and it cannot change or replace keys that are already stored. So the app must:
+
+- never turn on a switch by itself, and never because of `asks_me` alone,
+- never replace a stored key because the list shows another one; a device with a new key is a new device with the switch off,
+- show the name it stored with the key for a trusted device, and mark devices that are new.
 
 ### Keys
 
@@ -97,9 +114,14 @@ The server pings every 20 seconds and marks a device offline after 45 seconds of
 
 | Request | Fields | Reply |
 |---|---|---|
-| `devices.list` | | `devices`: own computers and granted hosts, with `online`, `own` and `orgs` |
-| `device.revoke` | `device`, `with_vouched` (default false) | |
-| `connect` | `host`, `purpose` (`control`, the default, or `pair`) | `session`, `purpose`, `role`, `peer`, `peer_key`, `peer_name`, `relay` (`id`, `address`, `tls`, `ticket`, or null if none is set up) |
+| `devices.list` | | `devices`: own computers and granted hosts, with `device`, `key`, `name`, `platform`, `can_host`, `online`, `last_seen`, `own`, `orgs`, and the access fields below |
+| `device.revoke` | `device`, `with_vouched` (default false) | For good: also deletes its published list, its place in other lists and its requests |
+| `device.leave` | | Signing out. After the reply the server closes with 1000. See [Signing out](#signing-out) |
+| `access.publish` | `state` (`ready`, `needs_setup` or `off`), `viewers` (at most 100 device IDs) | Which devices may control the sender. See [Showing who has access](#showing-who-has-access) |
+| `access.ask` | `host` | The sender would like to control `host` |
+| `access.cancel` | `host` | Takes the question back |
+| `access.decline` | `device` | The sender, a host, says no to `device` |
+| `connect` | `host`, `purpose` (`control`, the default, or `pair`, deprecated) | `session`, `purpose`, `role`, `peer`, `peer_key`, `peer_name`, `relay` (`id`, `address`, `tls`, `ticket`, or null if none is set up) |
 | `session.reject` | `session`, `error` | Sent by the host |
 | `org.create` | `root_key`, `name`, `admin` (statement naming this device) | `org` |
 | `org.list` | | `orgs`, with this device's `role` and whether it is `admin` |
@@ -118,7 +140,34 @@ The server pings every 20 seconds and marks a device offline after 45 seconds of
 | `org.state` | To a host: the current `revocations` for `org`, on connecting and when they change |
 | `org.changed` | To admins: ask with `org.get` again |
 
-Close codes: 4000 `replaced` by a newer connection, 4001 `unauthorized`, 4002 `bad_request`, 4003 `revoked`. Do not reconnect automatically after 4000, 4001 or 4003.
+Close codes: 4000 `replaced` by a newer connection, 4001 `unauthorized`, 4002 `bad_request`, 4003 `revoked`, and 1000 after `device.leave`. Do not reconnect automatically after any of these.
+
+### Showing who has access
+
+Only between devices of the same user, and only for display. `connect` works the same whatever is published, and the host answers with `session.reject` `not_trusted` if it does not trust the viewer.
+
+`devices.list` has for each device:
+
+| Field | Meaning |
+|---|---|
+| `allows_me` | The last list this device published has the caller |
+| `host_state` | The last `state` it published, or null if it never did or belongs to another user |
+| `asks_me` | It waits for the caller's answer |
+| `asked` | The caller waits for its answer |
+| `ask_declined` | It said no to the caller less than 10 minutes ago |
+
+- **Publishing.** Send `access.publish` after every `ready` and at each change. It replaces the whole earlier list, and is kept while the host is offline. IDs that are not active devices of the same user, and the sender's own, are dropped without an error. Publishing the same again changes nothing and costs little.
+- A device that is signed out is not active, so publishing meanwhile drops it. **Publish again when a trusted device appears in the list**, or it will show `allows_me: false` after signing in again although the host still trusts it.
+- **Asking.** A request also works while the host is offline and ends after 7 days. Asking again renews it. It ends when the host publishes a list with the device in it, declines, or when it is taken back.
+- After a decline the same device cannot ask the same host for 10 minutes (`rate_limited`).
+- `access.cancel` and `access.decline` answer `ok` also when nothing is waiting any more, because both sides may act at the same moment.
+- `devices.changed` goes to both sides when a request is made, renewed, taken back or declined, and to the user's other devices when a published list or state changes. The device that published gets no push. Nothing is pushed when time runs out: ask for the list again after 10 minutes to see `ask_declined` end.
+
+### Signing out
+
+After `device.leave` the device is gone from all lists, `connect` to it gives `not_found`, and logging in on `/v1/ws` closes with 4001. It is not revoked: enrolling again with the same key and the same user brings it back, with its published list. Its waiting requests in both directions are removed. For another user the key stays `key_in_use`, so the app makes a new one.
+
+Hosts keep the key of a signed-out device in their trusted list. To take its access away, turn off its switch or revoke it. A revoked key never comes back: enrolling fails with `revoked`, and the app makes a new key.
 
 ## Tickets
 
@@ -147,7 +196,9 @@ The relay closes without replying if a side sends something else than a ticket, 
 - The viewer checks that the host's key matches the device ID it chose. The host applies the trust rules above.
 - No video is sent and no input is accepted before both checks pass.
 
-### Pairing for personal trust
+### Pairing for personal trust (deprecated)
+
+Replaced by [the switch on the host](#the-switch-on-the-host). Kept, together with `purpose: "pair"`, until the new app is released.
 
 1. The host shows a pairing code, valid for 10 minutes and one successful use.
 2. Both sides connect with the TLS-PSK setup the prototype has today.
@@ -156,7 +207,9 @@ The relay closes without replying if a side sends something else than a ticket, 
 
 **Through the relay:** when the two cannot reach each other, the viewer sends `connect` with `purpose: "pair"`. Both sides join the relay as usual, and run steps 2 and 3 above inside it. The host accepts only while it is showing a code, and otherwise rejects with `not_pairing`. It must send a `pair` session to pairing and never to screen sharing. Both devices must belong to the same user. The code still has to be read on the host, for example over SSH or by someone there.
 
-### Approval by a trusted viewer
+### Approval by a trusted viewer (deprecated)
+
+Replaced by `access.ask` and the switch on the host. `vouch.*` is kept until the new app is released. Note that `access.ask` needs someone at the host to answer, or control of it from a device it already trusts.
 
 For adding a viewer when nobody is at the host. N is the new viewer, T a viewer the host trusts, H the host. All three belong to the same user and are online.
 
@@ -196,14 +249,14 @@ A viewer added this way can approve others too. When a stolen viewer is revoked,
 | 4 | `peer_timeout` | The other side did not join in time |
 | 5 | `busy` | Relay is full |
 
-Control channel: `not_found`, `offline`, `no_approver`, `busy`, `exists`, `too_many`, `bad_statement`, `rate_limited`, `bad_request`, `internal`. HTTP adds `unauthorized`, `revoked`, `key_in_use`, `too_many_devices`, `unknown_provider`, `bad_redirect_uri` and the sign-in errors above. For a host the user may not know about, the answer is always `not_found`.
+Control channel: `not_found`, `offline`, `no_approver`, `busy`, `exists`, `too_many`, `bad_statement`, `rate_limited`, `bad_request`, `internal`. HTTP adds `unauthorized`, `revoked`, `key_in_use`, `too_many_devices`, `unknown_provider`, `bad_redirect_uri` and the sign-in errors above. For a host the user may not know about, the answer is always `not_found`. `rate_limited` means too many messages, or for `access.ask` that the host declined less than 10 minutes ago. `not_found` also covers devices that signed out.
 
 ## App requests
 
 1. Device key and self-signed certificate, and TLS 1.3 with both sides checked by key.
 2. Trust list, pinned organization root and highest `seq`, stored where ordinary programs of the same user cannot change them. This matters on computers that run coding agents.
 3. Outgoing relay connection on the host. Please check whether Network.framework can act as the TLS server on a connection it dialed. If not, a local bridge can join the relay connection to the existing listener.
-4. Sign-in, including without a screen; pairing; device list; reconnecting.
+4. Sign-in and signing out, including without a screen; device list with the switch and requests; reconnecting.
 5. Admin features: create an organization, save the recovery key, sign and renew statements.
 6. Show on the host who is connected and through which kind of trust.
 7. Check what works after a restart, with FileVault and at the login screen.
