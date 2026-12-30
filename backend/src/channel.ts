@@ -108,6 +108,13 @@ export class Channel {
         this.push(s.viewer, { type: "session.rejected", session: m.session, error: text(m.error, 32) });
         return {};
       }
+      case "session.signal": {
+        const s = typeof m.session === "string" ? this.sessions.get(m.session) : undefined;
+        if (!s || (s.viewer !== d.id && s.host !== d.id)) throw new Refuse("not_found");
+        if (!m.data || typeof m.data !== "object" || Array.isArray(m.data) || Buffer.byteLength(JSON.stringify(m.data)) > 32 * 1024) throw new Refuse("bad_request");
+        this.push(s.viewer === d.id ? s.host : s.viewer, { type: "session.signal", session: m.session, data: m.data });
+        return {};
+      }
       case "org.create": return this.orgCreate(d, m);
       case "org.list": return { orgs: (["user", "host"] as const).flatMap((r) => this.db.orgsOf(d.id, r).map((o) => ({ org: o.id, name: o.name, role: r, admin: this.policy(o.id).isAdmin(d.id, this.now()) }))) };
       case "org.get": return this.orgGet(d, m);
@@ -261,7 +268,7 @@ export class Channel {
     const session = token(16), relays = this.cfg.relays, relay = relays[Math.floor(Math.random() * relays.length)];
     if (!this.sessions.set(session, { viewer: d.id, host: h.id })) throw new Refuse("busy");
     const offer = (dev: Device, peer: Device, r: "host" | "viewer") => ({
-      session, purpose, role: r, peer: peer.id, peer_key: peer.public_key, peer_name: peer.name,
+      session, purpose, role: r, stun: this.cfg.stun, peer: peer.id, peer_key: peer.public_key, peer_name: peer.name,
       relay: relay ? { ...relay, ticket: signJws("rd-ticket+jwt", { sid: session, dev: dev.id, role: r, aud: relay.id, iat: now, exp: now + TICKET_LIFE, jti: token(16) }, this.cfg.ticketKey) } : null,
     });
     this.db.audit(now, purpose === "pair" ? "pair.offered" : "connect.offered", { user: d.user_id, device: d.id, target: h.id, org: statements[0]?.org });

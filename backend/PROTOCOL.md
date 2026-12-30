@@ -2,7 +2,7 @@
 
 Draft 4, 2026-12-29. The control service in `src/` implements sign-in, the control channel, statements and tickets. `src/relay.ts` implements the relay. Draft 4 adds `access.*` and `device.leave` for the simpler app, and deprecates pairing codes and `vouch.*`. App work is listed under [App requests](#app-requests).
 
-Decided by the user: personal use first, unattended access, Google/Microsoft sign-in, hosted by us and self-hosted, strict device trust **and** organization admin trust, many-to-many access between users and devices, TCP first and UDP later. The rest is proposed.
+Decided by the user: personal use first, unattended access, Google/Microsoft sign-in, hosted by us and self-hosted, strict device trust **and** organization admin trust, many-to-many access between users and devices, TCP first, then direct UDP. The rest is proposed.
 
 ## Rules that must hold
 
@@ -261,6 +261,35 @@ Control channel: `not_found`, `offline`, `no_approver`, `busy`, `exists`, `too_m
 6. Show on the host who is connected and through which kind of trust.
 7. Check what works after a restart, with FileVault and at the login screen.
 
-## Later: UDP
+## Direct UDP (WebRTC)
 
-The apps would run QUIC end to end, directly where possible. The relay would forward UDP packets without reading them. Trust, statements, sign-in and tickets stay the same; only joining the relay changes.
+When both computers can reach each other, the apps send the session over a direct WebRTC connection (libdatachannel) instead of the relay. Trust, statements, sign-in and tickets stay the same; only the transport changes.
+
+**STUN.** The `connect` reply and the `session.offer` push carry `stun: string[]`, the `host:port` addresses from the `STUN` setting (empty if unset). Both sides use them to find their public address.
+
+**Signaling.** The control channel forwards messages between the viewer and the host of a live session.
+
+- Request: `{type: "session.signal", session, data}`, where `data` is a JSON object of at most 32 KiB (offer, answer or candidate). Reply: `ok`.
+- The other side receives the push `{type: "session.signal", session, data}`, with `data` unchanged. The backend does not read it.
+- Errors: `bad_request` (`data` is not an object, or is too big), `not_found` (the session is unknown or expired, or the sender is neither its viewer nor its host), `rate_limited`.
+- Signaling does not extend the session's lifetime (60 seconds from `connect`), so the first signal must come quickly.
+
+**When.** The viewer offers UDP only when `stun` is non-empty, and the host answers only then. With an empty list there is no UDP path: nothing is signaled, and the viewer joins the relay as soon as no direct TCP try is pending.
+
+**Signal data.** The `data` of `session.signal` is one of these, and anything else ends the UDP path:
+
+- `{"type": "offer" | "answer", "sdp": string}`: a session description. The viewer sends the offer, the host the answer.
+- `{"candidate": string, "mid": string}`: one ICE candidate (`a=candidate:…`). Candidates trickle in both directions.
+
+Only IPv4 is used. Each side binds to `0.0.0.0`, does not send IPv6 candidates, and drops IPv6 candidates it receives. A remote description must carry exactly one `a=fingerprint:` line, at any level, and it must be `sha-256`; otherwise it is refused and the UDP path ends. Once the path is open, further signals are ignored.
+
+**Channels.** Both sides create the same two data channels, negotiated in advance (no in-band channel setup):
+
+- `control`, stream ID 0, reliable and ordered. Its bytes are bridged to a TCP connection on `127.0.0.1`, and the usual TLS 1.3 session with the device-key check (see "End-to-end security") runs inside it, exactly as over the relay.
+- `video`, stream ID 1, unordered, `maxRetransmits` 0. One message is one frame: its 24-byte header, then the frame.
+
+**Fingerprint check.** The DTLS certificates are not trusted by themselves, and nothing is signed. After TLS is up inside `control`, each side sends `FINGERPRINT` (message 16, 64 bytes) over TLS: first its own SHA-256 DTLS fingerprint, then the other side's as it saw it in the accepted description. The receiver compares both halves with its own view (the sender's own fingerprint must be the remote one it saw, and the sender's view of it must be its own local one). The host sends first; the viewer answers only after its check passed. A mismatch ends the UDP session, and the viewer falls back to the relay. A peer that sends no `FINGERPRINT` within 1 second, such as an older version, keeps the session with all video on `control`.
+
+**Routing video.** Once the check passed, keyframes with the `CONFIG` before them, and frames over 64 KiB, go on `control`; all other frames go on `video`. The viewer decodes in frame-ID order, treats a missing frame as a gap, and sends `KEY_REQUEST` over `control`. `ACK`s go over `control`; the host counts unacknowledged frames as lost after `max(200 ms, 3 × the smoothed capture-to-ACK time)`, at most 1 second.
+
+**Order.** From one `connect` reply, direct TCP (when there is an address on this network) and UDP race. A UDP path that opens while a direct TCP try is still pending waits up to 1 second before the TLS session starts on it, so that the host does not get two sessions from one Mac. The relay is joined 3 seconds after the start if neither has connected, with the ticket from the same reply. A UDP session that breaks reconnects with a new `connect`, UDP first again. The host joins the relay at once; if that join fails before the UDP path opened, its `session.reject` waits until the UDP path fails or its 10-second wait ends.

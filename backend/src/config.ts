@@ -10,6 +10,7 @@ export type Config = {
   ticketKey: KeyObject; // Ed25519 private key
   providers: ProviderConfig[];
   relays: Relay[];
+  stun: string[]; // host:port, told to both sides of a session for finding a direct path
   signup: "open" | string[]; // verified emails, or "issuer|subject"
   trustProxy: boolean;
 };
@@ -42,10 +43,12 @@ export function fromEnv(env = process.env): Config {
     if (i < 1 || !m) throw new Error("RELAYS must look like id=host:port or id=tls://host:port, separated by commas");
     return { id: r.slice(0, i), address: m[2]!, tls: !!m[1] };
   });
+  const stun = list(env.STUN);
+  if (stun.some((a) => !/^[^/\s]+:\d+$/.test(a))) throw new Error("STUN must look like host:port, separated by commas");
   const data = env.DATA_DIR ?? "data";
   return {
     publicUrl: url.origin, dbPath: `${data}/backend.db`, ticketKey: ticketKey(env.TICKET_KEY_FILE ?? `${data}/ticket-key.pem`),
-    providers, relays, trustProxy: env.TRUST_PROXY === "1",
+    providers, relays, stun, trustProxy: env.TRUST_PROXY === "1",
     signup: env.SIGNUP === "open" ? "open" : list(env.ALLOWED_USERS).map((s) => s.includes("|") ? s : s.toLowerCase()),
   };
 }

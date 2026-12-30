@@ -8,6 +8,7 @@ services:
     environment:
       PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}
       RELAYS: main=${DOMAIN}:7443
+      # STUN: ${DOMAIN}:3478  # a STUN server for direct connections; leave unset to use only the relay
       TRUST_PROXY: "1"
       HOST: 0.0.0.0
       PORT: "8080"

@@ -6,6 +6,7 @@ Runs the control service, one relay and Caddy (HTTPS with automatic certificates
 
 - A small Linux server with a public IP address, about 1-2 CPUs and 2 GB of memory, with Docker and its Compose plugin. Choose a region close to the computers that will connect, because distance adds delay.
 - Open TCP ports **80**, **443** and **7443** to everyone, and SSH only to yourself.
+- Open **3478/udp** too, for the STUN server that lets the Macs find a direct UDP path. Without it everything still works, through the relay.
 - Point the domain at the server's IP address **before** the first start, because the certificate depends on it.
 - Relay traffic is about 2 GB per hour in one direction at 4 Mbit/s, and up to 14 GB at 30 Mbit/s. Check what the provider charges.
 
@@ -33,6 +34,8 @@ On the server, create `remote-backend/.env`:
     ALLOWED_USERS=you@example.com
 
 `ALLOWED_USERS` lists who may create an account, separated by commas. Do not set `SIGNUP=open` on a public server yet: the relay has no traffic limit per user. Compose sets `PUBLIC_URL`, `RELAYS` and the ports itself.
+
+`STUN` is a list of STUN servers, `host:port` separated by commas, that the backend gives to the apps. Leave it empty for no direct UDP path.
 
 ## 5. Start
 
@@ -86,6 +89,7 @@ Never run `docker compose down -v`: `-v` deletes the data. Without a backup, eve
 | `redirect_uri_mismatch` | The address in step 2 must match exactly |
 | "No access to this server" | Add the ID shown on that page to `ALLOWED_USERS`, then `docker compose up -d` |
 | "The server has to be updated…" in the app | Follow [Update](#update) |
+| Connections always use the relay | Port 3478/udp must be open and `STUN` set (`docker compose logs stun`). A VPN, WARP or a phone hotspot can also prevent a direct path |
 | Macs are online but do not connect | Port 7443 must be open. See `docker compose logs relay` |
 | The app says "Not connected to the server" | `docker compose logs control`. The server address in the app must be exactly `https://` and the domain |
 

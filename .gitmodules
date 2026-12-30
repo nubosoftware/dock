@@ -1,0 +1,6 @@
+[submodule "remote-mac/third_party/libdatachannel"]
+	path = remote-mac/third_party/libdatachannel
+	url = https://github.com/paullouisageneau/libdatachannel.git
+[submodule "remote-mac/third_party/mbedtls"]
+	path = remote-mac/third_party/mbedtls
+	url = https://github.com/Mbed-TLS/mbedtls.git

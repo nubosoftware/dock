@@ -72,6 +72,8 @@ final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStreamDelegat
 
 /// Moving test picture, so that the whole path can be measured without capturing anybody's screen.
 final class TestSource: FrameSource {
+    /// Only for tests: random pictures, whose frames are too big for the `video` channel.
+    static var testNoise = false
     var onFrame: ((CVPixelBuffer, UInt64) -> Void)?
     var onStop: ((String) -> Void)?
     private let queue: DispatchQueue, width: Int, height: Int
@@ -107,7 +109,9 @@ final class TestSource: FrameSource {
         guard let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == 0, let b = out else { return }
         CVPixelBufferLockBaseAddress(b, [])
         let luma = CVPixelBufferGetBaseAddressOfPlane(b, 0)!, row = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
-        for y in 0..<height { page.withUnsafeBytes { _ = memcpy(luma + y * row, $0.baseAddress! + ((y + n * 4) % Self.pageRows) * width, width) } }
+        if Self.testNoise { for y in 0..<height { arc4random_buf(luma + y * row, width) } } else {
+            for y in 0..<height { page.withUnsafeBytes { _ = memcpy(luma + y * row, $0.baseAddress! + ((y + n * 4) % Self.pageRows) * width, width) } }
+        }
         memset(CVPixelBufferGetBaseAddressOfPlane(b, 1)!, 128, CVPixelBufferGetBytesPerRowOfPlane(b, 1) * CVPixelBufferGetHeightOfPlane(b, 1))
         CVPixelBufferUnlockBaseAddress(b, [])
         n += 1
@@ -267,8 +271,16 @@ final class Host {
     private var viewerDrags = false
     /// The drag clipboard when the button went down, how often to look at it yet, and the list that was sent for this drag.
     private var dragSeen = 0, dragLooks = 0, dragList: UInt32?, press = 0
-    /// Local ports that lead to the relay.
-    private var relayPorts: Set<UInt16> = []
+    /// Local ports that lead to the relay or to a UDP path, and which.
+    private var relayPorts: [UInt16: Lane] = [:]
+    private struct Lane { let route: Route; weak var path: RTCPath? }
+    /// The UDP path of this session, from the start. Video goes on its `video` channel only once the viewer's
+    /// fingerprint message proved that the DTLS peer is the TLS peer: then `videoChannel` is set.
+    private weak var udpPath: RTCPath?, videoChannel: RTCPath?
+    private var lossTimer: DispatchSourceTimer?
+    /// Why this side ended the session, shown with "Ready" afterwards.
+    private var endNote: String?
+    private var udpFrames = 0, controlFrames = 0, keyRequests = 0
     private var source: FrameSource?
     private var pointer: PointerSource?
     private var pointerTimer: DispatchSourceTimer?
@@ -316,9 +328,9 @@ final class Host {
 
     /// 0 while it is not listening.
     var listeningPort: UInt16 { queue.sync { door == nil ? 0 : port } }
-    /// A connection from this local port comes through the relay.
-    func relayOpens(_ from: UInt16) { queue.sync { _ = relayPorts.insert(from) } }
-    func relayEnded(_ from: UInt16) { queue.async { self.relayPorts.remove(from) } }
+    /// A connection from this local port comes through the relay, or through a UDP path, which is `path`.
+    func relayOpens(_ from: UInt16, as route: Route = .relay, path: RTCPath? = nil) { queue.sync { relayPorts[from] = Lane(route: route, path: path) } }
+    func relayEnded(_ from: UInt16) { queue.async { self.relayPorts[from] = nil } }
 
     /// Ends the session of a Mac that is no longer trusted.
     func dismiss(_ key: Data) { queue.async { if self.peerKey == key { self.peer?.close("", bye: Int(BYE_REMOVED)) } } }
@@ -329,6 +341,7 @@ final class Host {
         generation += 1
         peer = p; peerKey = key
         needKey = true
+        udpPath = nil; videoChannel = nil; lossTimer?.cancel(); lossTimer = nil; endNote = nil
         viewerDrags = false; dragLooks = 0; dragList = nil
         waiting = nil; latest = nil
         rd_pacer_start(options.bitrate, &pacer)
@@ -345,13 +358,18 @@ final class Host {
         source = s
         s.start()
         var route = Route.direct
-        if case .hostPort(_, let from) = p.connection.endpoint, relayPorts.contains(from.rawValue) { route = .relay }
+        if case .hostPort(_, let from) = p.connection.endpoint, let lane = relayPorts[from.rawValue] {
+            route = lane.route
+            if route == .udp { udpPath = lane.path }
+        }
+        sendFingerprints()
         onStatus("\(name) is connected (\(route.rawValue))\(options.allowControl ? " and can control this Mac" : " and can see this screen").")
     }
 
     private func end() {
         generation += 1
         peer = nil; peerKey = nil
+        udpPath = nil; videoChannel = nil; lossTimer?.cancel(); lossTimer = nil
         beat?.cancel(); beat = nil
         clipTimer?.cancel(); clipTimer = nil
         clipboard?.stopFiles("The connection ended before the files were copied."); clipboard = nil
@@ -363,7 +381,8 @@ final class Host {
         drops = []; dragLooks = 0; dragList = nil; press += 1
         if waitingInput != nil { waitingInput = [] }
         input.releaseAll()
-        if door != nil { onStatus("Ready. Nobody is connected.") }
+        if door != nil { onStatus("Ready. Nobody is connected." + (endNote.map { " " + $0 } ?? "")) }
+        endNote = nil
     }
 
     private func startClipboard(_ p: Peer) {
@@ -505,7 +524,9 @@ final class Host {
         case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
         case Int(MSG_FILE_GET): clipboard?.asked(h, body)
         case Int(MSG_FILE_PART): clipboard?.part(h, body)
+        case Int(MSG_FINGERPRINT): checkFingerprints(body)
         case Int(MSG_KEY_REQUEST):
+            keyRequests += 1
             needKey = true
             sendAgain()
         default: break
@@ -514,6 +535,7 @@ final class Host {
 
     /// Keeps only the newest picture. An older one that could not be sent yet is replaced.
     private func offer(_ b: CVPixelBuffer, _ t: UInt64) {
+        countLost()
         if waiting != nil { skipped += 1 }
         waiting = (b, t)
         latest = b
@@ -568,7 +590,18 @@ final class Host {
         let id = rd_pacer_finish(&pacer, copied == noErr ? 0 : 1)
         guard id != 0 else { needKey = true; return sendAgainSoon() }
         frames += 1
-        peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: id, time: time, body: data)
+        // Keyframes, with their CONFIG, and big frames stay reliable and in order on `control`.
+        if let v = videoChannel, notSync, data.count <= Self.videoMax {
+            var h = rd_Header(kind: UInt32(MSG_FRAME), flags: 0, len: UInt32(data.count), id: id, time_us: time)
+            var m = Data(count: 24)
+            _ = m.withUnsafeMutableBytes { rd_put_header(&h, $0.bindMemory(to: UInt8.self).baseAddress, 24) }
+            m.append(data)
+            // A refused frame is never acknowledged: the pacer counts it as lost, and the viewer asks for a keyframe.
+            if v.sendVideo(m) { udpFrames += 1 } else { skipped += 1 }
+        } else {
+            controlFrames += 1
+            peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: id, time: time, body: data)
+        }
         pump()
     }
 
@@ -585,6 +618,44 @@ final class Host {
         }
         return out
     }
+
+    // Video over UDP
+
+    private static let videoMax = 65_536
+    /// Only for tests: the host reports a wrong fingerprint for the viewer, or none at all, as an older version would.
+    static var testForgesFingerprint = false, testSendsNoFingerprint = false
+
+    /// Over TLS: this side's DTLS fingerprint, then the viewer's as this side sees it.
+    private func sendFingerprints() {
+        guard let f = udpPath?.fingerprints, !Self.testSendsNoFingerprint else { return }
+        peer?.send(kind: MSG_FINGERPRINT, body: f.local + (Self.testForgesFingerprint ? Data(count: 32) : f.remote))
+    }
+
+    /// The viewer's view must match this side's: its own is the one DTLS checked here, and it saw this side's.
+    private func checkFingerprints(_ body: Data) {
+        guard let path = udpPath, videoChannel == nil else { return }
+        guard let f = path.fingerprints, body.count == 64, body.prefix(32) == f.remote, body.suffix(32) == f.local else {
+            let why = Viewer.checkFailed
+            onStatus(why)
+            endNote = why
+            peer?.close(why)
+            return
+        }
+        videoChannel = path
+        // Frames lost on `video` are never acknowledged. Also while the screen is still, so that the pacer's clock moves.
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(20))
+        t.setEventHandler { [weak self] in self?.countLost() }
+        t.resume()
+        lossTimer = t
+    }
+
+    private func countLost() {
+        guard videoChannel != nil else { return }
+        if rd_pacer_lost(&pacer, nowUs()) > 0 { pump() }
+    }
+
+    func videoCounts() -> (udp: Int, control: Int, keyRequests: Int) { queue.sync { (udpFrames, controlFrames, keyRequests) } }
 
     func snapshot() -> (frames: Int, skipped: Int, bitrate: UInt32, inputs: Int, bytes: Int, encoder: String, latencies: [UInt32]) {
         queue.sync { (frames, skipped, pacer.bitrate, input.count, peer?.bytesSent ?? 0, encoder.name, latencies) }

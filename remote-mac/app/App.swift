@@ -191,6 +191,8 @@ final class Model: ObservableObject {
             switch m["type"] as? String {
             case "session.offer": self.relayHost?.offer(m, account: a)
             case "session.rejected": self.connector?.rejected(m)
+            // Each ignores the sessions it does not know.
+            case "session.signal": self.connector?.signal(m); self.relayHost?.signal(m)
             default: break
             }
         }
@@ -306,8 +308,8 @@ final class Model: ObservableObject {
         }
         let c = Connector(to: d, direct: direct, trust: trust, account: account, alwaysRelay: alwaysRelay)
         connector = c; viewing = d.key
-        // `shown` stays on screen, dimmed, until a new view is connected.
-        var view: RemoteView?, shown: RemoteView?
+        // `shown` stays on screen, dimmed, until a new view is connected. Racing paths each have a view in `views`.
+        var views: [RemoteView] = [], shown: RemoteView?
         let board = NSPasteboard.general
         clipNote = ""
         c.prepare = { [weak self] v in
@@ -315,18 +317,22 @@ final class Model: ObservableObject {
             if let old = shown?.viewer { v.clipSeen = old.lastClipSeen() }
             v.onFiles = { [weak v] s in DispatchQueue.main.async { if let self, let v, self.shownViewer === v { self.fileProgress = s; self.window?.subtitle = s ?? self.route } } }
             v.onClipSkip = { s in DispatchQueue.main.async { self?.clipSkipped(s) } }
-            view = RemoteView(viewer: v)
+            views = Array(views.suffix(2)) + [RemoteView(viewer: v)]
         }
         c.onLost = { [weak self] why in shown?.lost(); self?.viewStatus = "\(why) Reconnecting…" }
         c.onStatus = { [weak self] in self?.viewStatus = $0 }
-        c.onConnected = { [weak self, weak c] v, route in if let self, let c, self.connector === c, let view { self.trust?.used(d.key); shown = view; self.show(view, d.name, route) } }
+        c.onConnected = { [weak self, weak c] v, route in
+            guard let self, let c, self.connector === c, let view = views.first(where: { $0.viewer === v }) else { return }
+            views = []
+            self.trust?.used(d.key); shown = view; self.show(view, d.name, route)
+        }
         c.onEnd = { [weak self, weak c] why in
             guard let self, let c, self.connector === c else { return }
             self.connecting = false
             self.fail(why)
             if c.notAllowed { self.access?.wasRefused(d.id) }
             self.connector = nil; self.viewing = nil
-            view = nil; shown = nil
+            views = []; shown = nil
             self.window?.delegate = nil
             self.window?.close()
             self.window = nil

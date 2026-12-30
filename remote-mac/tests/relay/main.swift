@@ -42,6 +42,8 @@ func pace(_ t: Try) -> String { let n0 = t.frames, l0 = t.viewer!.takeLatencies(
   return String(format: "%.0f fps, capture to decoded p50 %.1f ms, p95 %.1f ms", fps, Double(l[l.count / 2]) / 1000, Double(l[l.count * 95 / 100]) / 1000) }
 var lastFps = 0.0
 
+// The host answers no UDP offer, as an older version, so that these sessions take the relay. The udp suite races them.
+RelayHost.udpEnabled = false
 let h = Mac(), v = Mac(), x = Mac()
 ok([h, v, x].allSatisfy { $0.account.state == .online }, "three Macs signed in")
 var t = Try(v, h, nil).settle(); ok(t.route == nil && t.why!.contains("not_sharing"), "host not sharing: \(t.text)")
@@ -68,6 +70,11 @@ let ended = Date(); t.c.cancel(); wait(3) { h.status.hasPrefix("Ready") }; let q
 ok(carried() > 500_000, String(format: "the relay itself reports %d bytes carried, %.1f s after closing", carried(), Date().timeIntervalSince(ended)))
 wait(2) { h.status.hasPrefix("Ready") }
 
+// The dev server has no STUN servers here: no UDP offer, and with no direct address the relay is joined at once.
+h.pushes = []; v.pushes = []
+t = Try(v, h, nil).settle(); let signals = (h.pushes + v.pushes).filter { $0["type"] as? String == "session.signal" }.count
+ok(t.route == .relay && t.frames > 30 && t.took < 1.5 && signals == 0, String(format: "without STUN servers, no UDP and the relay at once, after %.2f s: ", t.took) + "\(t.text), \(signals) signals")
+t.c.cancel(); wait(2) { h.status.hasPrefix("Ready") }
 t = Try(v, h, at(1)).settle(); ok(t.route == .relay && t.frames > 30, String(format: "direct refused, then relay after %.1f s: ", t.took) + t.text); t.c.cancel()
 t = Try(v, h, .hostPort(host: "192.0.2.1", port: 47100)).settle(); ok(t.route == .relay && t.frames > 30, String(format: "direct never answers, then relay after %.1f s: ", t.took) + t.text)
 h.door.stop(); wait(4) { t.lost > 0 }; wait(12) { t.route == .relay && t.frames > 30 }; ok(t.lost == 1 && t.route == .relay && t.frames > 30, "a broken relay connection is made again: \(t.text)")

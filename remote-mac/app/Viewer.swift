@@ -36,10 +36,23 @@ final class Viewer {
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     /// False when the host ended the session on purpose.
     private(set) var mayReturn = true
+    /// The UDP path the session runs over, or nil. Frames come on its `video` channel only after the fingerprint check.
+    private weak var path: RTCPath?
+    /// The host's fingerprint message matched, so frames on `video` are taken. `told`: `onConnected` was called.
+    private var udpVideo = false, told = false
+    /// On a UDP session, frames from both channels go through `gap`. Those on `video` that came early wait in `early`.
+    private var gap = rd_Gap(), early: [(h: rd_Header, body: Data, at: UInt64)] = [], gapTimer: DispatchSourceTimer?
+    private var taken = 0
+    /// Why a UDP session ends when the fingerprints do not match.
+    static let checkFailed = "The direct UDP path failed the security check."
 
-    /// Connects only if the other side proves `hostKey`.
-    func connect(to endpoint: NWEndpoint, identity: Identity, hostKey: Data) {
+    /// Connects only if the other side proves `hostKey`. With `path`, the connection runs over that UDP path; call it
+    /// then on the path's queue.
+    func connect(to endpoint: NWEndpoint, identity: Identity, hostKey: Data, path: RTCPath? = nil) {
+        self.path = path
+        path?.onVideo = { [weak self] d in self?.queue.async { self?.video(d) } }
         queue.async { [self] in
+            if path != nil { startGap() }
             let p = Peer(NWConnection(to: endpoint, using: trustedParameters(identity) { $0 == hostKey }), isHost: false, queue: queue, refused: "That is not the Mac you chose, or it does not allow this one to control it.")
             peer = p
             // In TLS 1.3 this side is ready before the host has decided. The host's first message shows that it agreed.
@@ -47,13 +60,14 @@ final class Viewer {
                 guard let self else { return }
                 rd_alive_heard(&self.alive, nowUs())
                 if Int(h.kind) == Int(MSG_BYE) { return self.goodbye(b) }
-                if !self.heard { self.heard = true; self.onConnected() }
+                if !self.heard { self.heard = true; self.heardFirst() }
                 self.handle(h, b)
             }
             p.onClose = { [weak self] why in
                 guard let self else { return }
                 self.beat?.cancel(); self.beat = nil
                 self.clipTimer?.cancel(); self.clipTimer = nil
+                self.gapTimer?.cancel(); self.gapTimer = nil; self.udpVideo = false; self.early = []
                 if let c = self.clipboard { self.clipSeen = max(self.clipSeen, c.seen) }
                 self.clipboard?.stopFiles("The connection ended before the files were copied.")
                 self.clipboard = nil; self.heldBack = nil
@@ -169,7 +183,8 @@ final class Viewer {
     private func handle(_ h: rd_Header, _ body: Data) {
         switch Int(h.kind) {
         case Int(MSG_CONFIG): configure(body)
-        case Int(MSG_FRAME): decode(h, body)
+        case Int(MSG_FRAME): if gapTimer != nil { inGap(h, body, onVideo: false) } else { decode(h, body) }
+        case Int(MSG_FINGERPRINT): checkFingerprints(body)
         case Int(MSG_POINTER):
             var p = rd_Pointer()
             if body.withUnsafeBytes({ rd_parse_pointer($0.bindMemory(to: UInt8.self).baseAddress, body.count, &p) }) == 1 {
@@ -243,6 +258,111 @@ final class Viewer {
             }
         }
         if r != noErr { askForKey(); ack() }
+    }
+
+    // Video over UDP
+
+    /// Only for tests: how many of the next messages on `video` to drop, as if lost.
+    static var testDropsVideo = 0
+    /// Only for tests: the viewer reports a wrong fingerprint for the host.
+    static var testForgesFingerprint = false
+    /// Only for tests: frames taken from `video`.
+    func videoTaken() -> Int { queue.sync { taken } }
+
+    /// Over TCP or the relay, the host's first message shows that it agreed. Over UDP, a matching fingerprint
+    /// message does, so that a failed check still leaves the relay. A host that sends none, as an older version
+    /// would not, connects after a second with all video on `control`.
+    private func heardFirst() {
+        guard path != nil else { return connected() }
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in if let self, self.peer != nil { self.connected() } }
+    }
+    private func connected() { if !told { told = true; onConnected() } }
+
+    /// The host's own fingerprint must be the one DTLS checked here, and the one it saw must be this side's.
+    private func checkFingerprints(_ body: Data) {
+        guard let path, !udpVideo else { return }
+        guard let f = path.fingerprints, body.count == 64, body.prefix(32) == f.remote, body.suffix(32) == f.local else {
+            peer?.close(Self.checkFailed)
+            return
+        }
+        peer?.send(kind: MSG_FINGERPRINT, body: f.local + (Self.testForgesFingerprint ? Data(count: 32) : f.remote))
+        udpVideo = true
+        connected()
+    }
+
+    private func startGap() {
+        rd_gap_start(&gap)
+        early = []
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(5))
+        t.setEventHandler { [weak self] in self?.gapTick() }
+        t.resume()
+        gapTimer = t
+    }
+
+    /// One message on `video` is one frame, with its header.
+    private func video(_ d: Data) {
+        guard udpVideo, peer != nil, d.count > 24 else { return }
+        var h = rd_Header()
+        guard d.prefix(24).withUnsafeBytes({ rd_parse_header($0.bindMemory(to: UInt8.self).baseAddress, 24, 0, &h) }) == 1,
+              Int(h.kind) == Int(MSG_FRAME), Int(h.len) == d.count - 24 else { return }
+        if Self.testDropsVideo > 0 { Self.testDropsVideo -= 1; return }
+        taken += 1
+        inGap(h, Data(d.dropFirst(24)), onVideo: true)
+    }
+
+    /// A frame on `video` that skips ids waits a little, because a big frame before it may still come on `control`.
+    /// While a keyframe is awaited, frames on `video` wait for it: those after it often arrive first.
+    private func inGap(_ h: rd_Header, _ body: Data, onVideo: Bool) {
+        if onVideo, h.id > gap.last, gap.waiting != 0 || h.id - gap.last > 1 {
+            early.append((h, body, nowUs()))
+            // Only a few: past that, they are lost anyway. The pacer lets few frames go unacknowledged.
+            if early.count > 30, let i = oldestEarly() { let e = early.remove(at: i); pass(e.h, e.body) }
+            if gap.waiting != 0 {
+                // Acknowledged now, or they would hold back the host's pacer, and with it the keyframe. A second
+                // acknowledgement after decoding is ignored.
+                peer?.send(kind: MSG_ACK, id: h.id, time: h.time_us)
+                if gap.asking == 0 { requestKey() }
+            }
+        } else {
+            pass(h, body)
+        }
+        drainEarly()
+    }
+
+    private func oldestEarly() -> Int? { early.indices.min { early[$0].h.id < early[$1].h.id } }
+
+    /// Frames that waited, as soon as they are next in line.
+    private func drainEarly() {
+        while gap.waiting == 0, let i = oldestEarly(), early[i].h.id <= gap.last &+ 1 {
+            let e = early.remove(at: i)
+            pass(e.h, e.body)
+        }
+    }
+
+    private func pass(_ h: rd_Header, _ body: Data) {
+        let r = rd_gap_frame(&gap, h.id, h.flags & 1)
+        if r == 0 { return decode(h, body) }
+        // The host counts every frame.
+        peer?.send(kind: MSG_ACK, id: h.id, time: h.time_us)
+        // A gap, or a first frame that is no keyframe.
+        if gap.waiting != 0 && gap.asking == 0 { requestKey() }
+    }
+
+    private func requestKey() {
+        peer?.send(kind: MSG_KEY_REQUEST)
+        rd_gap_asked(&gap, nowUs())
+    }
+
+    private func gapTick() {
+        let now = nowUs()
+        // Up to 50 ms for a frame that skips ids. Then it is a gap.
+        if gap.waiting == 0, let i = oldestEarly(), now >= early[i].at + 50_000 {
+            let e = early.remove(at: i)
+            pass(e.h, e.body)
+            drainEarly()
+        }
+        if rd_gap_keyframe_overdue(&gap, now) == 1 { requestKey() }
     }
 
     func takeLatencies() -> [UInt32] { queue.sync { latencies } }

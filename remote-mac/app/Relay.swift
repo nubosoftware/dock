@@ -16,7 +16,7 @@ func parseAddress(_ text: String, defaultPort: UInt16) -> NWEndpoint? {
     return host(t).map { .hostPort(host: $0, port: NWEndpoint.Port(rawValue: defaultPort)!) }
 }
 
-enum Route: String { case direct = "Direct", relay = "Relay" }
+enum Route: String { case direct = "Direct", udp = "Direct UDP", relay = "Relay" }
 
 /// Why a connection through the relay failed, for the user. The code is what the relay, the service or the other Mac said.
 func relayReason(_ code: String) -> String {
@@ -188,14 +188,28 @@ final class RelayBridge {
     }
 }
 
-/// Answers `session.offer` on the Mac that shares. On the main thread.
+/// Answers `session.offer` on the Mac that shares, through the relay and, when the viewer offers it, over UDP. On the main thread.
 final class RelayHost {
     private let trust: Trust
     /// The running host, or nil when this Mac is not sharing.
     var host: () -> Host? = { nil }
     private var bridges: [ObjectIdentifier: RelayBridge] = [:]
+    /// UDP paths by session, from the offer until they end.
+    private var paths: [String: RTCPath] = [:]
+    /// Sessions whose UDP path opened. The relay join of such a session ends with the relay's timeout, which is no error.
+    private var udpSessions: Set<String> = []
+    /// Refusals held back because the session's UDP path may still open. Sent only if it fails or never opens.
+    private var heldRejects: [String: () -> Void] = [:]
     /// Only for tests: skips the early answer, so that the key check alone has to refuse.
     var answersEarly = true
+    /// Only for tests: a host without UDP never answers the viewer's offer, as an older version of the app does.
+    static var udpEnabled = true
+    /// Only for tests.
+    var udpPaths: [RTCPath] { Array(paths.values) }
+    /// Only for tests: joining the relay fails at once with this code.
+    static var testRelayError: String?
+    /// A viewer that does not race UDP, such as one that always uses the relay, never sends an offer.
+    static let udpWaitSeconds = 10.0
 
     init(trust: Trust) { self.trust = trust }
 
@@ -207,42 +221,104 @@ final class RelayHost {
         guard let host = host(), host.listeningPort != 0 else { return reject("not_sharing") }
         // Only to tell the viewer why. What the service says about the viewer proves nothing: the TLS key check decides.
         if answersEarly && !trust.viewers.contains(where: { $0.id == seat.peer }) { return reject("not_trusted") }
-        open(seat, host.listeningPort, reject, opens: { host.relayOpens($0) }, ended: { host.relayEnded($0) })
+        let port = host.listeningPort
+        guard open(seat, port, reject, opens: { host.relayOpens($0) }, ended: { host.relayEnded($0) }) else { return }
+        // Without STUN servers the service offers no UDP path, and the viewer sends no offer.
+        if Self.udpEnabled, let stun = m["stun"] as? [String], !stun.isEmpty {
+            answer(seat.session, stun, port, account, opens: { host.relayOpens($0, as: .udp, path: $1) }, ended: { host.relayEnded($0) })
+        }
     }
 
-    private func open(_ seat: RelaySeat, _ port: UInt16, _ reject: @escaping (String) -> Void, opens: @escaping (UInt16) -> Void, ended: @escaping (UInt16) -> Void) {
-        guard let relay = seat.relay else { return reject("no_relay") }
-        guard bridges.count < 8 else { return reject("busy") }
-        let b = RelayBridge(relay), id = ObjectIdentifier(b)
+    /// `session.signal` from the service. Signals for sessions without a UDP path here are ignored.
+    func signal(_ m: [String: Any]) {
+        guard let s = m["session"] as? String, let p = paths[s], let d = m["data"] as? [String: Any] else { return }
+        p.signal(d)
+    }
+
+    /// Whether the relay part started. Otherwise the viewer was told why.
+    private func open(_ seat: RelaySeat, _ port: UInt16, _ reject: @escaping (String) -> Void, opens: @escaping (UInt16) -> Void, ended: @escaping (UInt16) -> Void) -> Bool {
+        guard let relay = seat.relay else { reject("no_relay"); return false }
+        guard bridges.count < 8 else { reject("busy"); return false }
+        let b = RelayBridge(relay), id = ObjectIdentifier(b), session = seat.session
         var from: UInt16 = 0
         bridges[id] = b
         b.onEnd = { [weak self] why in
             DispatchQueue.main.async {
-                self?.bridges[id] = nil
+                guard let self else { return }
+                self.bridges[id] = nil
                 if from != 0 { ended(from) }
-                // The viewer would otherwise wait for nothing.
-                if let why, why != "peer_timeout" { reject(why) }
+                let udp = self.udpSessions.remove(session) != nil
+                guard let why, why != "peer_timeout", !udp else { return }
+                // A UDP path that is still trying may yet connect. The viewer would otherwise wait for nothing.
+                if self.paths[session] != nil { self.heldRejects[session] = { reject(why) } } else { reject(why) }
             }
         }
+        if let code = Self.testRelayError {
+            DispatchQueue.main.async { b.onEnd(code) }
+            return true
+        }
         b.join(listenerPort: port) { p in from = p; opens(p) }
+        return true
     }
 
-    func stop() { bridges.values.forEach { $0.cancel() } }
+    /// Answers the viewer's offer for `session`, and once the path is open, connects it to the listener as the relay does.
+    private func answer(_ session: String, _ stun: [String], _ port: UInt16, _ account: Account, opens: @escaping (UInt16, RTCPath?) -> Void, ended: @escaping (UInt16) -> Void) {
+        guard paths[session] == nil, paths.count < 8 else { return }
+        let p = RTCPath(role: .host, stun: stun, queue: .main)
+        var from: UInt16 = 0, opened = false
+        paths[session] = p
+        p.onSignal = { [weak account] d in account?.request("session.signal", ["session": session, "data": d]) { _ in } }
+        p.onOpen = { [weak self, weak p] in
+            guard let self, let p, self.paths[session] === p else { return }
+            opened = true
+            self.udpSessions.insert(session)
+            self.heldRejects[session] = nil
+            p.bridgeControl(listenerPort: port) { [weak p] f in from = f; opens(f, p) }
+        }
+        p.onFailed = { [weak self, weak p] _ in
+            guard let self, let p, self.paths[session] === p else { return }
+            self.paths[session] = nil
+            self.udpSessions.remove(session)
+            if from != 0 { ended(from) }
+            self.heldRejects.removeValue(forKey: session)?()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.udpWaitSeconds) { [weak self, weak p] in
+            guard let self, let p, self.paths[session] === p, !opened else { return }
+            self.paths[session] = nil
+            p.close()
+            self.heldRejects.removeValue(forKey: session)?()
+        }
+    }
+
+    func stop() {
+        bridges.values.forEach { $0.cancel() }
+        let all = paths.values
+        paths = [:]; heldRejects = [:]
+        all.forEach { $0.close() }
+    }
 }
 
-/// Opens a connection to another Mac: directly if that works, otherwise through the relay. On the main thread.
+/// Opens a connection to another Mac. Direct TCP to an address on this network and a UDP path through WebRTC race;
+/// the relay is joined only when neither has connected within a head start. On the main thread.
 final class Connector {
     private let device: Device, trust: Trust, account: Account?
     /// Asked before each try, because the address can change.
     private let direct: () -> NWEndpoint?, alwaysRelay: Bool
     /// Once a session has worked, a lost connection is made again until the user or the other Mac ends it.
     private var worked = false, retry = rd_Retry(), again: DispatchWorkItem?, attempt = 0
-    private var viewer: Viewer?, bridge: RelayBridge?, session: String?
-    private var directWhy: String?, over = false
+    /// The connected viewer, and those of the current try that are still connecting, by route.
+    private var viewer: Viewer?, trying: [Route: Viewer] = [:]
+    private var rtc: RTCPath?, bridge: RelayBridge?, session: String?
+    /// Where the open UDP path leads, until the viewer connects through it. Held back while direct TCP still tries.
+    private var udpAt: NWEndpoint?
+    /// The seat from `connect`, until the relay is joined. `asked`: `connect` was sent in this try. `waited`: the head start is over.
+    private var seat: RelaySeat?, asked = false, waited = false
+    /// Why the direct try failed, and why the relay cannot be used, kept until nothing direct is left.
+    private var directWhy: String?, relayWhy: String?, over = false
     private(set) var route: Route?
     /// The other Mac answered that it does not allow this one.
     private(set) var notAllowed = false
-    /// Gets each viewer before it connects, so that nothing is missed.
+    /// Gets each viewer before it connects, so that nothing is missed. Racing paths each get one.
     var prepare: (Viewer) -> Void = { _ in }
     var onStatus: (String) -> Void = { _ in }
     var onConnected: (Viewer, Route) -> Void = { _, _ in }
@@ -252,6 +328,11 @@ final class Connector {
     var onEnd: (String) -> Void = { _ in }
     /// Long enough for bad Wi-Fi, short enough to wait for when the other Mac is elsewhere.
     static let directSeconds = 3.0
+    /// UDP's head start over the relay. An older host never answers the offer, and costs this much.
+    static let udpSeconds: Double = 3.0
+    /// How long an open UDP path waits for a direct TCP try that is still going. Both handshakes at once would give
+    /// the host two sessions from this Mac, and it keeps the newer one.
+    static let udpGraceSeconds = 1.0
 
     init(to d: Device, direct: @escaping () -> NWEndpoint?, trust: Trust, account: Account?, alwaysRelay: Bool) {
         device = d; self.direct = direct; self.trust = trust; self.account = account; self.alwaysRelay = alwaysRelay
@@ -261,16 +342,23 @@ final class Connector {
     func start() {
         if over { return }
         attempt += 1
-        guard !alwaysRelay, let direct = direct() else { return askForRelay() }
+        if alwaysRelay { return ask(udp: false) }
+        let d = direct(), online = account?.state == .online
+        guard d != nil || online else { return relayFailed("no_server") }
         onStatus("Connecting to \(device.name)…")
-        let v = view(direct, .direct)
-        guard account?.state == .online else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.directSeconds) { [weak self] in
-            guard let self, self.viewer === v, self.route == nil else { return }
-            self.directWhy = "It did not answer directly."
-            self.viewer = nil
-            v.close()
-            self.askForRelay()
+        if let d { view(d, .direct) }
+        guard online else { return }
+        ask(udp: true)
+        let mine = attempt
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(Self.directSeconds, Self.udpSeconds)) { [weak self] in
+            guard let self, self.attempt == mine, self.route == nil, !self.over else { return }
+            self.waited = true
+            if let v = self.trying.removeValue(forKey: .direct) {
+                self.directWhy = "It did not answer directly."
+                v.close()
+            }
+            self.dropUDP()
+            self.next()
         }
     }
 
@@ -279,7 +367,17 @@ final class Connector {
     /// `session.rejected` from the service.
     func rejected(_ m: [String: Any]) {
         guard route == nil, let s = session, m["session"] as? String == s else { return }
-        relayFailed(m["error"] as? String ?? "rejected")
+        // The host answers no UDP offer of a session it refused.
+        relayWhy = m["error"] as? String ?? "rejected"
+        seat = nil
+        dropUDP()
+        next()
+    }
+
+    /// `session.signal` from the service. Signals for another session are ignored.
+    func signal(_ m: [String: Any]) {
+        guard let p = rtc, let s = session, m["session"] as? String == s, let d = m["data"] as? [String: Any] else { return }
+        p.signal(d)
     }
 
     private func end(_ why: String) {
@@ -291,9 +389,10 @@ final class Connector {
     }
 
     private func letGo() {
-        let v = viewer, b = bridge
-        viewer = nil; bridge = nil; session = nil; route = nil; directWhy = nil
-        v?.close(); b?.cancel()
+        let vs = [viewer].compactMap { $0 } + trying.values, p = rtc, b = bridge
+        viewer = nil; trying = [:]; rtc = nil; bridge = nil; seat = nil; session = nil; route = nil
+        directWhy = nil; relayWhy = nil; asked = false; waited = false; udpAt = nil
+        vs.forEach { $0.close() }; p?.close(); b?.cancel()
     }
 
     /// Ends, or tries again if there was a session before.
@@ -309,27 +408,58 @@ final class Connector {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: w)
     }
 
-    @discardableResult private func view(_ e: NWEndpoint, _ r: Route) -> Viewer {
+    private func view(_ e: NWEndpoint, _ r: Route) {
         let v = Viewer()
-        viewer = v
+        trying[r] = v
         prepare(v)
         v.onConnected = { [weak self] in DispatchQueue.main.async {
-            guard let self, self.viewer === v, !self.over else { return }
-            self.route = r
-            self.worked = true
-            rd_retry_ready(&self.retry, nowUs())
-            self.onConnected(v, r)
+            guard let self, self.trying[r] === v, self.route == nil, !self.over else { return }
+            self.won(v, r)
         } }
         v.onClosed = { [weak self] why in DispatchQueue.main.async {
-            guard let self, self.viewer === v, !self.over else { return }
-            if self.route == nil && r == .direct && self.account?.state == .online {
-                self.directWhy = why
-                self.viewer = nil
-                self.askForRelay()
-            } else { self.failed(why, final: !v.mayReturn) }
+            guard let self, !self.over else { return }
+            if self.viewer === v { return self.failed(why, final: !v.mayReturn) }
+            guard self.trying[r] === v else { return }
+            self.trying[r] = nil
+            // A direct try that fails leaves the others, and the relay after them.
+            guard r != .relay, self.asked else { return self.failed(why, final: !v.mayReturn) }
+            if r == .direct { self.directWhy = why; self.viaUDP() } else { self.dropUDP() }
+            if why == Viewer.checkFailed { self.onStatus("\(why) Connecting through the relay…") }
+            self.next()
         } }
-        v.connect(to: e, identity: trust.identity, hostKey: device.key)
-        return v
+        v.connect(to: e, identity: trust.identity, hostKey: device.key, path: r == .udp ? rtc : nil)
+    }
+
+    /// The first to connect. The others are closed, and the relay is not joined.
+    private func won(_ v: Viewer, _ r: Route) {
+        trying[r] = nil
+        let losers = trying.values
+        trying = [:]
+        losers.forEach { $0.close() }
+        if r != .udp { dropUDP() }
+        seat = nil
+        viewer = v
+        route = r
+        worked = true
+        rd_retry_ready(&retry, nowUs())
+        onConnected(v, r)
+    }
+
+    private func dropUDP() {
+        let p = rtc
+        rtc = nil; udpAt = nil
+        p?.close()
+        trying.removeValue(forKey: .udp)?.close()
+    }
+
+    /// After a direct try ended before connecting: once nothing direct is left, joins the relay, or tells why it cannot.
+    private func next() {
+        guard !over, route == nil, trying[.direct] == nil, trying[.udp] == nil, rtc == nil else { return }
+        if let why = relayWhy { return relayFailed(why) }
+        // Otherwise `connect` has not answered yet, and its answer comes here again.
+        guard bridge == nil, let s = seat else { return }
+        seat = nil
+        join(s)
     }
 
     private func relayFailed(_ code: String) {
@@ -337,24 +467,68 @@ final class Connector {
         failed(directWhy == nil ? relayReason(code) : "No direct connection, and the relay failed: \(relayReason(code))", final: code == "not_trusted" || code == "not_found")
     }
 
-    private func askForRelay() {
+    /// Sends `connect`. With `udp`, also offers a UDP path and holds the seat back for `next`.
+    private func ask(udp: Bool) {
         if over { return }
         guard let account, account.state == .online else { return relayFailed("no_server") }
-        onStatus("Connecting to \(device.name) through the relay…")
+        if !udp { onStatus("Connecting to \(device.name) through the relay…") }
+        asked = true
         let mine = attempt
         account.call("connect", ["host": device.id, "purpose": "control"]) { [weak self] r in
-            guard let self, !self.over, self.attempt == mine else { return }
+            guard let self, !self.over, self.attempt == mine, self.route == nil else { return }
             switch r {
-            case .failure(let e): self.relayFailed(e.code)
+            case .failure(let e): self.relayWhy = e.code
             case .success(let m):
-                guard let seat = RelaySeat(m, role: "viewer"), seat.peer == self.device.id, seat.purpose == "control" else { return self.relayFailed("bad_reply") }
-                guard let relay = seat.relay else { return self.relayFailed("no_relay") }
+                guard let seat = RelaySeat(m, role: "viewer"), seat.peer == self.device.id, seat.purpose == "control" else { self.relayWhy = "bad_reply"; break }
                 self.session = seat.session
-                let b = RelayBridge(relay)
-                self.bridge = b
-                b.onEnd = { [weak self] why in DispatchQueue.main.async { if let self, let why, self.bridge === b { self.relayFailed(why) } } }
-                b.join { [weak self] local in DispatchQueue.main.async { if let self, !self.over, self.bridge === b { self.view(local, .relay) } } }
+                guard seat.relay != nil else { self.relayWhy = "no_relay"; break }
+                self.seat = seat
+                // No STUN servers means no UDP path: the relay is joined as soon as nothing direct is left.
+                if udp, !self.waited, let stun = m["stun"] as? [String], !stun.isEmpty { self.offer(seat.session, stun) }
+            }
+            self.next()
+        }
+    }
+
+    /// The viewer's side of the UDP path. Once it is open, the viewer connects through it like through the relay.
+    private func offer(_ session: String, _ stun: [String]) {
+        let p = RTCPath(role: .viewer, stun: stun, queue: .main)
+        rtc = p
+        // A refusal, such as `not_found` for a session that ended, leaves the head start to decide.
+        p.onSignal = { [weak self] d in self?.account?.request("session.signal", ["session": session, "data": d]) { _ in } }
+        p.onFailed = { [weak self, weak p] _ in
+            guard let self, let p, self.rtc === p else { return }
+            self.rtc = nil
+            // After a UDP win, the viewer's own connection ends too, and reconnects.
+            self.trying.removeValue(forKey: .udp)?.close()
+            self.next()
+        }
+        p.onOpen = { [weak self, weak p] in
+            guard let self, let p, self.rtc === p, self.route == nil else { return }
+            p.bridgeControl { [weak self, weak p] local in
+                guard let self, let p, self.rtc === p, self.route == nil, !self.over else { return }
+                self.udpAt = local
+                guard self.trying[.direct] != nil else { return self.viaUDP() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.udpGraceSeconds) { [weak self, weak p] in
+                    if let self, let p, self.rtc === p { self.viaUDP() }
+                }
             }
         }
+    }
+
+    /// Connects through the open UDP path, once.
+    private func viaUDP() {
+        guard let e = udpAt, rtc != nil, route == nil, !over, trying[.udp] == nil else { return }
+        udpAt = nil
+        view(e, .udp)
+    }
+
+    private func join(_ s: RelaySeat) {
+        guard let relay = s.relay else { return relayFailed("no_relay") }
+        onStatus("Connecting to \(device.name) through the relay…")
+        let b = RelayBridge(relay)
+        bridge = b
+        b.onEnd = { [weak self] why in DispatchQueue.main.async { if let self, let why, self.bridge === b { self.relayFailed(why) } } }
+        b.join { [weak self] local in DispatchQueue.main.async { if let self, !self.over, self.bridge === b { self.view(local, .relay) } } }
     }
 }

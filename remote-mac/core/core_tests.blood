@@ -374,3 +374,107 @@ test "a drop has a place on the screen, and a drag has none" {
 test "only the viewer takes over a drag" {
     assert length_ok(DRAG, true, 0) && !length_ok(DRAG, false, 0) && !length_ok(DRAG, true, 1)
 }
+
+test "fingerprint messages come from either side and are exactly 64 bytes" {
+    let b: [u8; 24] = [0u8; 24]
+    let g = blank_header()
+    assert put_header(Header { kind: FINGERPRINT, flags: 0, len: 64, id: 0, time_us: 0 }, mut b)
+    assert parse_header(b, true, mut g)
+    assert parse_header(b, false, mut g)
+    assert put_header(Header { kind: FINGERPRINT, flags: 0, len: 63, id: 0, time_us: 0 }, mut b)
+    assert !parse_header(b, true, mut g)
+    assert !parse_header(b, false, mut g)
+    assert put_header(Header { kind: FINGERPRINT, flags: 0, len: 65, id: 0, time_us: 0 }, mut b)
+    assert !parse_header(b, true, mut g)
+    assert !parse_header(b, false, mut g)
+}
+
+test "frames in order decode, a gap asks for a keyframe once, and a keyframe recovers" {
+    let g = Gap.start()
+    assert g.frame(1, true) == 0
+    assert g.frame(2, false) == 0
+    assert g.frame(3, false) == 0
+    assert g.frame(5, false) == 2
+    assert g.frame(6, false) == 1
+    assert g.frame(7, true) == 0
+    assert g.frame(8, false) == 0
+}
+
+test "an old frame arriving late is dropped, not a gap" {
+    let g = Gap.start()
+    assert g.frame(1, true) == 0
+    assert g.frame(2, false) == 0
+    assert g.frame(3, false) == 0
+    assert g.frame(2, false) == 1
+    assert g.frame(4, false) == 0
+}
+
+test "a keyframe that arrives after later frames is still accepted" {
+    let g = Gap.start()
+    assert g.frame(1, true) == 0
+    assert g.frame(2, false) == 0
+    assert g.frame(3, false) == 0
+    assert g.frame(5, false) == 2
+    assert g.frame(9, false) == 1
+    assert g.frame(8, true) == 0
+    assert g.frame(9, false) == 0
+    assert g.frame(10, false) == 0
+}
+
+test "a keyframe request is repeated after 500 ms" {
+    let g = Gap.start()
+    let t: u64 = 2_000_000
+    assert !g.keyframe_overdue(t)
+    g.asked(t)
+    assert !g.keyframe_overdue(t + 499_999)
+    assert g.keyframe_overdue(t + 500_000)
+    assert g.frame(1, true) == 0
+    assert !g.keyframe_overdue(t + 500_000)
+}
+
+/// Sends frames until the pacer is full, and returns how many are in flight.
+priv fn fill(mut p: Pacer) -> u32 {
+    while p.begin() { assert p.finish(false) != 0 }
+    p.sent - p.acked
+}
+
+test "lost frames stop blocking the pacer after 200 ms when nothing was acknowledged yet" {
+    let p = Pacer.start(20_000_000)
+    let t: u64 = 5_000_000
+    assert p.lost(t) == 0
+    let n = fill(mut p)
+    assert n == p.limit
+    assert !p.may_encode()
+    assert p.lost(t + 200_000) == 0
+    assert !p.may_encode()
+    assert p.lost(t + 200_001) == n
+    assert p.may_encode()
+    assert !p.ack(1, t, t + 300_000)
+    assert p.lost(t + 3_000_000) == 0
+}
+
+test "lost frames count after three times the smoothed time" {
+    let p = Pacer.start(20_000_000)
+    let t: u64 = 5_000_000
+    assert p.begin()
+    assert p.finish(false) == 1
+    assert p.ack(1, t, t + 100_000)
+    assert p.smooth_us == 100_000
+    let n = fill(mut p)
+    assert n > 0
+    assert p.lost(t + 100_000 + 300_000) == 0
+    assert p.lost(t + 100_000 + 300_001) == n
+}
+
+test "lost frames count after 1 s at most" {
+    let p = Pacer.start(20_000_000)
+    let t: u64 = 5_000_000
+    assert p.begin()
+    assert p.finish(false) == 1
+    assert p.ack(1, t, t + 500_000)
+    assert p.smooth_us == 500_000
+    let n = fill(mut p)
+    assert n > 0
+    assert p.lost(t + 500_000 + 1_000_000) == 0
+    assert p.lost(t + 500_000 + 1_000_001) == n
+}

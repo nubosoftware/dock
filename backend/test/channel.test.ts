@@ -36,6 +36,38 @@ test("own devices: list, presence, connect and tickets", async () => {
   await refused(mac.ask("connect", { host: mini.key.id }), "offline");
 });
 
+test("session.signal reaches the other side unchanged, both ways", async () => {
+  const mac = await s.device("sig"), mini = await s.device("sig", { name: "mini" });
+  const v = await mac.ok("connect", { host: mini.key.id }), h = await mini.wait("session.offer");
+  const offer = { sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n", type: "offer" }, answer = { sdp: "v=0\r\na=x\r\n", type: "answer" };
+  await mac.ok("session.signal", { session: v.session, data: offer });
+  const got = await mini.wait("session.signal");
+  assert.deepEqual([got.session, got.data], [h.session, offer]);
+  await mini.ok("session.signal", { session: h.session, data: answer });
+  const back = await mac.wait("session.signal");
+  assert.deepEqual([back.session, back.data], [v.session, answer]);
+});
+
+test("session.signal is refused for strangers, unknown sessions and big or odd data", async () => {
+  const mac = await s.device("sig2"), mini = await s.device("sig2", { name: "mini" }), eve = await s.device("sig2x");
+  const v = await mac.ok("connect", { host: mini.key.id });
+  await refused(eve.ask("session.signal", { session: v.session, data: { a: 1 } }), "not_found");
+  await refused(mac.ask("session.signal", { session: token(16), data: { a: 1 } }), "not_found");
+  await refused(mac.ask("session.signal", { data: { a: 1 } }), "not_found");
+  for (const data of ["x", null, [1], 5, undefined, { pad: "x".repeat(33 * 1024) }]) await refused(mac.ask("session.signal", { session: v.session, data }), "bad_request");
+  await mac.ok("session.signal", { session: v.session, data: { pad: "x".repeat(30 * 1024) } });
+});
+
+test("connect tells both sides the STUN servers", async () => {
+  const t = await start({ stun: ["stun.example:3478"] });
+  try {
+    const a = await t.device("stun"), b = await t.device("stun", { name: "mini" });
+    const v = await a.ok("connect", { host: b.key.id }), h = await b.wait("session.offer");
+    assert.deepEqual(v.stun, ["stun.example:3478"]);
+    assert.deepEqual(h.stun, ["stun.example:3478"]);
+  } finally { await t.stop(); }
+});
+
 test("a stranger learns nothing", async () => {
   const mac = await s.device("own2"), eve = await s.device("eve");
   await refused(eve.ask("connect", { host: mac.key.id }), "not_found");

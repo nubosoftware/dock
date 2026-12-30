@@ -104,3 +104,18 @@ pub fn flow_ask(mut f: rd.Flow) -> u32 { flag(f.ask()) }
 
 @export("rd_flow_answer")
 pub fn flow_answer(mut f: rd.Flow, took_us: u64) { f.answer(took_us) }
+
+@export("rd_pacer_lost")
+pub fn pacer_lost(mut p: rd.Pacer, now_us: u64) -> u32 { p.lost(now_us) }
+
+@export("rd_gap_start")
+pub fn gap_start(mut g: rd.Gap) { g = rd.Gap.start() }
+
+@export("rd_gap_frame")
+pub fn gap_frame(mut g: rd.Gap, id: u32, key: u32) -> u32 { g.frame(id, key != 0) }
+
+@export("rd_gap_keyframe_overdue")
+pub fn gap_keyframe_overdue(g: rd.Gap, now_us: u64) -> u32 { flag(g.keyframe_overdue(now_us)) }
+
+@export("rd_gap_asked")
+pub fn gap_asked(mut g: rd.Gap, now_us: u64) { g.asked(now_us) }

@@ -64,7 +64,7 @@ export async function start(over: Partial<Config> = {}, now?: () => number, port
   const idp = await fakeProvider();
   const ticket = generateKeyPairSync("ed25519");
   const cfg: Config = {
-    publicUrl: "", dbPath: ":memory:", ticketKey: ticket.privateKey, signup: "open", trustProxy: true, relays: [{ id: "r1", address: "relay.test:443", tls: true }],
+    publicUrl: "", dbPath: ":memory:", ticketKey: ticket.privateKey, signup: "open", trustProxy: true, relays: [{ id: "r1", address: "relay.test:443", tls: true }], stun: [],
     providers: [{ name: "google", label: "Google", discovery: `${idp.url}/.well-known/openid-configuration`, scope: "openid email", clientId: "client", clientSecret: "secret" }], ...over,
   };
   const app = build(cfg, now);

@@ -20,6 +20,8 @@ pub struct Pacer {
     pub smooth_us: u32
     pub pad: u32
     pub changed_us: u64
+    /// When an acknowledgement last came, or when `lost` last saw nothing in flight.
+    pub progress_us: u64
 }
 
 priv const FRAME_US: u32 = 16_667
@@ -28,7 +30,7 @@ pub fn Pacer.start(bitrate: u32) -> Pacer {
     Pacer {
         sent: 0, acked: 0, encoding: 0, limit: 3,
         bitrate: bitrate, min_bitrate: 1_000_000, max_bitrate: std.num.max(bitrate, 1_000_000),
-        best_us: 0, smooth_us: 0, pad: 0, changed_us: 0,
+        best_us: 0, smooth_us: 0, pad: 0, changed_us: 0, progress_us: 0,
     }
 }
 
@@ -53,6 +55,7 @@ pub fn Pacer.finish(mut p: Pacer, dropped: bool) -> u32 {
 pub fn Pacer.ack(mut p: Pacer, id: u32, captured_us: u64, now_us: u64) -> bool {
     if id <= p.acked || id > p.sent || captured_us > now_us { return false }
     p.acked = id
+    p.progress_us = now_us
     let sample = std.num.min(now_us - captured_us, 10_000_000).to_u32()
     if p.best_us == 0 || sample < p.best_us { p.best_us = sample }
     p.smooth_us = if p.smooth_us == 0 { sample } else { (p.smooth_us * 7 + sample) / 8 }
@@ -69,6 +72,31 @@ pub fn Pacer.ack(mut p: Pacer, id: u32, captured_us: u64, now_us: u64) -> bool {
     }
     true
 }
+
+/// Frames sent on an unreliable channel may never be acknowledged. Call this now and then: when nothing has
+/// progressed for `lost_after_us`, every frame still waiting counts as gone, so that it stops blocking `may_encode`.
+/// Returns how many. The viewer will ask for a keyframe when it sees the gap.
+pub fn Pacer.lost(mut p: Pacer, now_us: u64) -> u32 {
+    if p.sent == p.acked {
+        p.progress_us = std.num.max(p.progress_us, now_us)
+        return 0
+    }
+    if now_us < p.progress_us || now_us - p.progress_us <= p.lost_after_us() { return 0 }
+    let n = p.sent - p.acked
+    p.acked = p.sent
+    p.progress_us = now_us
+    n
+}
+
+/// Three smoothed times from capture to acknowledgement, so that a burst which loses the whole window costs
+/// little more than one round trip. Never under 200 ms, which is also the wait before any acknowledgement came,
+/// so that a little jitter loses nothing, and never over 1 s.
+pub fn Pacer.lost_after_us(p: Pacer) -> u64 {
+    std.num.clamp(p.smooth_us.to_u64() * 3, LOST_MIN_US, LOST_MAX_US)
+}
+
+priv const LOST_MIN_US: u64 = 200_000
+priv const LOST_MAX_US: u64 = 1_000_000
 
 /// Keys and buttons that are down, so that a lost connection never leaves one stuck.
 @repr(C) @derive(Copy)
@@ -264,4 +292,55 @@ pub fn Flow.answer(mut f: Flow, took_us: u64) {
             if f.window < MAX_WINDOW { f.window += 1 }
         }
     }
+}
+
+/// Follows the ids of frames on an unreliable channel, which may be lost, late or out of order. After a gap
+/// nothing can be decoded until a keyframe, because later frames build on the missing one. Keyframes travel on
+/// another channel and may arrive before or after the deltas around them, so `last` is the last id handed to
+/// the decoder, and a dropped delta never moves it.
+@repr(C) @derive(Copy)
+pub struct Gap {
+    /// Last id given to the decoder.
+    pub last: u32
+    /// 1 until a keyframe arrives.
+    pub waiting: u32
+    /// 1 while a keyframe request is unanswered.
+    pub asking: u32
+    pub pad: u32
+    pub asked_us: u64
+}
+
+priv const REASK_US: u64 = 500_000
+
+/// Starts waiting for a keyframe, because nothing can be decoded without one. When the caller starts without
+/// one it must call `asked` and send KEY_REQUEST itself.
+pub fn Gap.start() -> Gap { Gap { last: 0, waiting: 1, asking: 0, pad: 0, asked_us: 0 } }
+
+/// 0: decode it. 1: drop it. 2: a frame is missing, so drop it and send KEY_REQUEST.
+pub fn Gap.frame(mut g: Gap, id: u32, key: bool) -> u32 {
+    if id <= g.last { return 1 }
+    if key {
+        g.last = id
+        g.waiting = 0
+        g.asking = 0
+        return 0
+    }
+    if g.waiting != 0 { return 1 }
+    if id - g.last == 1 {
+        g.last = id
+        return 0
+    }
+    g.waiting = 1
+    2
+}
+
+/// The viewer sent KEY_REQUEST.
+pub fn Gap.asked(mut g: Gap, now_us: u64) {
+    g.asking = 1
+    g.asked_us = now_us
+}
+
+/// True when the keyframe is late, so the request was probably lost and should be sent again.
+pub fn Gap.keyframe_overdue(g: Gap, now_us: u64) -> bool {
+    g.asking != 0 && now_us >= g.asked_us && now_us - g.asked_us >= REASK_US
 }

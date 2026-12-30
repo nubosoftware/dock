@@ -167,6 +167,9 @@ test("configuration", () => {
   try {
     const c = fromEnv(env);
     assert.deepEqual(c.relays, [{ id: "eu", address: "relay.example.com:443", tls: true }, { id: "b", address: "10.0.0.1:7443", tls: false }]);
+    assert.deepEqual(c.stun, []);
+    assert.deepEqual(fromEnv({ ...env, STUN: "stun.example.com:3478, 10.0.0.1:3478" }).stun, ["stun.example.com:3478", "10.0.0.1:3478"]);
+    assert.throws(() => fromEnv({ ...env, STUN: "x" }));
     assert.deepEqual(c.signup, ["a@x.com", "https://i|S"]);
     assert.equal(statSync(`${dir}/d/ticket-key.pem`).mode & 0o777, 0o600);
     assert.ok(fromEnv(env).ticketKey.equals(c.ticketKey));

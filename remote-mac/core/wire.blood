@@ -31,6 +31,9 @@ pub const FILE_GET: u32 = 13
 pub const FILE_PART: u32 = 14
 /// Viewer to host: the files being dragged there go on to the viewer's Mac, so the host ends its drag. The header's `id` names the list.
 pub const DRAG: u32 = 15
+/// Both ways, once, before the UDP video channel opens. The body is 32 bytes of the sender's own SHA-256 DTLS
+/// fingerprint, then 32 bytes of the peer's as the sender saw it, so that each side can check the TLS peer vouches for the DTLS one.
+pub const FINGERPRINT: u32 = 16
 /// Host to viewer, before the host ends a session on purpose. The body is one of the reasons below.
 pub const BYE: u32 = 10
 
@@ -68,6 +71,7 @@ pub const SCROLL: u32 = 6
 priv fn length_ok(kind: u32, from_viewer: bool, len: u32) -> bool {
     if kind == PING || kind == CLIP_ACK { return len == 0 }
     if kind == FILE_GET { return len == 16 }
+    if kind == FINGERPRINT { return len == 64 }
     if kind == FILE_PART { return len >= 16 && len <= 16 + CLIP_PIECE }
     if kind == CLIP { return len > 0 && len <= CLIP_PIECE }
     if from_viewer {
