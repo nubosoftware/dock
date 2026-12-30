@@ -35,6 +35,12 @@ print("--- lists that lie")
 func entry(_ k: UInt32, _ p: String, _ size: UInt64 = 0, link: String = "") -> Data { var d = Data(); d.put(k); d.put(UInt32(p.utf8.count)); d.put(UInt32(link.utf8.count)); d.put(UInt32(0)); d.put(size); d.put(UInt64(1)); return d + Data(p.utf8) + Data(link.utf8) }
 ok(FileList(entry(2, "a") + entry(1, "a/b", 5))?.total == 5, "a right list")
 for (what, d) in [("nothing", Data()), ("..", entry(1, "../x")), ("an absolute path", entry(1, "/tmp/x")), ("a folder that is not listed", entry(1, "a/b")), ("a file inside a link", entry(3, "a", link: "/tmp") + entry(1, "a/b")), ("the same path twice", entry(1, "a") + entry(1, "a")), ("cut off", entry(1, "abc").dropLast()), ("bytes at the end", entry(1, "a") + Data([1]))] { ok(FileList(d) == nil, "refused: \(what)") }
+// Swift joins these with the slash into one character, but macOS still sees a slash.
+for (what, a, b) in [("before", "a\u{600}", "b"), ("after", "a", "\u{301}b")] {
+    ok(FileList(entry(3, a, link: "/tmp") + entry(3, a + "/" + b, link: "x")) == nil, "refused: a link inside a link, with a character joined to the slash \(what) it")
+    ok(FileList(entry(2, a) + entry(1, a + "/" + b, 5))?.tops == [a], "a right list with a character joined to the slash \(what) it")
+}
+ok(FileList(entry(1, "\u{FEFF}a"))?.items[0].path.utf8.elementsEqual("\u{FEFF}a".utf8) == true, "a name is used as it was checked, with a byte order mark")
 /// A receiver whose other side is this test.
 func fetch(_ d: Data, _ answer: @escaping (FileFetch, Data) -> Void) -> FileFetch { var f: FileFetch!; f = FileFetch(id: 1, list: FileList(d)!, ask: { b in DispatchQueue.main.async { answer(f, b) } }, onFail: { _ in }); f.start(); wait(3) { f.over }; pause(0.1); return f }
 func reply(_ b: Data, _ status: UInt32 = 0, _ d: Data? = nil, offset: UInt64? = nil) -> Data { var x = Data(); x.put(b.u32(0)); x.put(status); x.put(offset ?? b.u64(8)); return x + (d ?? Data(count: Int(b.u32(4)))) }
@@ -42,6 +48,10 @@ ok(fetch(entry(1, "a", 100_000)) { $0.part(reply($1)) }.state == .done, "right a
 for (what, r) in [("too few bytes", { reply($0, 0, Data(count: 5)) }), ("too many bytes", { reply($0, 0, Data(count: 65_536 + 1)) }), ("another place", { reply($0, offset: 7) }), ("an error", { reply($0, 1, Data()) })] as [(String, (Data) -> Data)] { let n = received(), f = fetch(entry(1, "a", 100_000)) { $0.part(r($1)) }; ok({ if case .failed = f.state { return true }; return false }() && received() == n, "ends and leaves nothing: \(what)") }
 ok({ if case .failed = fetch(entry(1, "a") + entry(1, "A"), { _, _ in }).state { return true }; return (try? base.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) == true }(), "two names that are the same on this disk")
 ok({ if case .failed(let w) = fetch(entry(1, "a", 900_000_000_000_000), { _, _ in }).state { return w.contains("free space") }; return false }(), "more than fits on the disk")
+// Links are not made through a folder that has become a link meanwhile.
+let outside = dir("outside"), swapped = fetch(entry(2, "a") + entry(1, "b", 1) + entry(3, "a/c", link: "x")) { f, b in let a = f.place.appendingPathComponent("a"); try! fm.removeItem(at: a); try! fm.createSymbolicLink(at: a, withDestinationURL: outside); f.part(reply(b)) }
+ok({ if case .failed = swapped.state { return true }; return false }() && tree(outside).isEmpty, "no link is made outside the folder")
+ok({ let f = fetch(entry(2, "a") + entry(2, "a/b") + entry(3, "a/b/c", link: "../d") + entry(3, "e", link: "a")) { _, _ in }; return f.state == .done && tree(f.place) == ["a": "folder", "a/b": "folder", "a/b/c": "-> ../d", "e": "-> a"] }(), "links in folders and beside them")
 // The sender gives out only what was listed.
 let q = DispatchQueue(label: "src"); var got: [Data] = []; let secret = make(dir("src").appendingPathComponent("listed"), random(1000)); let src = FileSource(queue: q) { _, b in DispatchQueue.main.async { got.append(b) } }
 let one = try FileList.make([secret]); q.sync { src.offer(7, one.list, one.places) }
