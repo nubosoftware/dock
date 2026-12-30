@@ -64,6 +64,13 @@ hub.names = [b.id: "Fake", a.id: "Fake", c.id: "Air 2"]; hub.tell(); settle(); o
 let twin = Mac("Mini"); hub.tell(); settle(); ok(b.access.rows.filter { $0.name == "Mini" }.map(\.isNew).sorted { !$0 && $1 } == [false, true] && b.access.rows.count == 3, "another Mac under a known name is a new one"); hub.macs.removeAll { $0 === twin || $0 === b }; hub.tell(); settle()
 a.access.revoked([b.id]); ok(a.row(b) == nil && a.trust.viewers.isEmpty && a.removed.count == 2, "removed from the account"); hub.macs.append(b); hub.tell(); settle()
 
+// signing out on this Mac, which is not the same as a server that is away
+a.access.allow(b.id, true); settle(); n = a.removed.count; let before = a.trust.viewers.map(\.key); ok(a.access.shares && !a.access.rows.isEmpty, "signed in: shared and listed")
+a.access.signedOut = true; settle(); ok(a.access.rows.isEmpty && !a.access.shares && a.trust.viewers.map(\.key) == before && a.removed.count == n, "signed out: no Macs listed and nothing shared, but the switches are kept")
+a.access.heard(nil); a.access.found([b.id]); hub.tell(); settle(); ok(a.access.rows.isEmpty && !a.access.shares, "also when one is found on this network")
+a.access.signedOut = false; a.access.heard(nil); ok(a.row(b)?.allowed == true && a.access.shares, "signed in again: as before"); hub.tell(); settle()
+b.access.heard(nil); ok(b.row(a)?.action == .connect, "a server that is away changes nothing"); a.access.allow(b.id, false); settle(); ok(!a.access.shares, "nobody may control it: not shared"); a.access.found([]); hub.tell(); settle()
+
 // things that go wrong
 a.vault.broken = true; a.access.allow(b.id, true); settle(); ok(a.trust.viewers.isEmpty && !a.row(b)!.allowed && !a.access.problem.isEmpty, "not on when it could not be saved: \(a.access.problem)"); a.vault.broken = false
 hub.refuse = "rate_limited"; a.access.allow(c.id, true); settle(); hub.refuse = nil; wait(3) { hub.lists[a.id]?.1 == [c.id] }; ok(hub.lists[a.id]?.1 == [c.id], "publishing is tried again")
@@ -97,6 +104,11 @@ if !source.contains("access.publish") || !FileManager.default.fileExists(atPath:
   h.access.allow(v.trust.identity.id, true); wait(3) { v.row(h)!.action == .connect }
   var left = false; v.account.signOut { left = true }; wait(4) { left && h.row(v)?.listed == false }; ok(left && v.account.state == .signedOut && h.row(v)?.listed == false && h.row(v)?.allowed == true, "signed out: gone from the account's list, still allowed here")
   v.signIn(); wait(3) { h.row(v)?.listed == true && v.row(h)?.action == .connect }; ok(v.account.state == .online && v.row(h)?.action == .connect, "signed in again with the same key: \(v.account.problem)"); s = v.see(h); ok(s == "Relay", "and connects: \(s)")
+  var seen = 0, ended: String?, live: Viewer?; let open = Connector(to: Device(key: h.trust.identity.publicKey, name: "H"), direct: { nil }, trust: v.trust, account: v.account, alwaysRelay: true)
+  v.connector = open; open.prepare = { x in live = x; x.onPicture = { _, _ in DispatchQueue.main.async { seen += 1 } } }; open.onLost = { ended = $0 }; open.onEnd = { ended = $0 }; open.start(); wait(8) { seen > 5 }
+  h.access.onChange = { if !h.access.shares { h.door.stop(); h.host?.stop(); h.host = nil } }; h.access.signedOut = true; wait(3) { ended != nil }; ok(seen > 5 && live != nil && ended != nil, "signing out ends an open session: \(ended ?? "still open")"); open.cancel()
+  s = v.see(h); ok(s != "Relay", "and no new one opens: \(s)")
+  h.access.onChange = {}; h.access.signedOut = false; h.host = Host(o); try h.host!.start(); wait(2) { h.host!.listeningPort != 0 }; s = v.see(h); ok(s == "Relay", "signed in again: \(s)")
   h.account.disconnect(); wait(3) { v.row(h)?.online == false }; ok(v.row(h)?.action == .connect && v.row(h)?.online == false, "access is known while the other Mac is offline"); h.account.connect(); wait(4) { h.account.listed }
   var gone = false; h.account.revoke(v.trust.identity.id) { gone = $0 == nil }; wait(4) { gone && v.account.state == .signedOut && h.row(v) == nil }; ok(gone && h.row(v) == nil && h.trust.viewers.isEmpty && v.refused == .some(nil), "removed: trusted nowhere, and that Mac knows its key is no longer taken")
   v.refused = nil; v.signIn(); wait(2) { v.refused != nil }; ok(v.refused == .some("google"), "signing in with it says so: \(v.account.problem)")

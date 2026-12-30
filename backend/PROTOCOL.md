@@ -167,6 +167,8 @@ Only between devices of the same user, and only for display. `connect` works the
 
 After `device.leave` the device is gone from all lists, `connect` to it gives `not_found`, and logging in on `/v1/ws` closes with 4001. It is not revoked: enrolling again with the same key and the same user brings it back, with its published list. Its waiting requests in both directions are removed. For another user the key stays `key_in_use`, so the app makes a new one.
 
+The app that signs out also ends its sessions and lets nobody connect until it signs in again. That is its own decision: a 4001 or 4003 from the server does not make it stop sharing on the local network.
+
 Hosts keep the key of a signed-out device in their trusted list. To take its access away, turn off its switch or revoke it. A revoked key never comes back: enrolling fails with `revoked`, and the app makes a new key.
 
 ## Tickets

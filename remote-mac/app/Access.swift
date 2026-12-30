@@ -29,6 +29,11 @@ final class Access {
     private var devices: [AccountDevice]?, nearby = Set<String>(), state = "off", published: String?
     /// Said no when this Mac connected, although the server shows that they allow it.
     private var refused = Set<String>(), again: Timer?
+    /// The user signed out on this Mac: no other Mac is shown or let in until signing in again. The switches are kept.
+    /// Not for a server that is away or forgot this Mac, because it must not be able to cut off a Mac that nobody is at.
+    var signedOut = false { didSet { if signedOut != oldValue { build() } } }
+    /// Whether other Macs may connect to this one now.
+    var shares: Bool { !signedOut && !trust.viewers.isEmpty }
     /// The rows changed, or the list of who may control this Mac.
     var onChange: () -> Void = {}
     /// Ask the server for the list again.
@@ -72,6 +77,7 @@ final class Access {
         for d in trust.viewers + (devices == nil ? trust.hosts.filter { $0.allows != false } : []) where !out.contains(where: { $0.id == d.id }) {
             out.append(Row(id: d.id, key: d.key, name: d.name, online: false, nearby: nearby.contains(d.id), allowed: viewers.contains(d.id), asksMe: false, action: devices == nil && hosts.contains(d.id) ? .connect : .none, isNew: false, listed: false))
         }
+        if signedOut { out = [] }
         out.sort { ($0.name.lowercased(), $0.id) < ($1.name.lowercased(), $1.id) }
         if out != rows { rows = out }
         // The server says nothing when a no runs out after 10 minutes, or a question after 7 days.

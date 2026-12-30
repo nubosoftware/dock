@@ -15,7 +15,7 @@ struct MainView: View {
                 Spacer()
                 if m.connectedViewer != nil { Button("Disconnect") { m.disconnectViewer() } }
                 if m.accountState == .stopped { Button("Reconnect") { m.reconnect() } }
-                if !m.signedOut { Button("Sign Out") { m.signOut() } }
+                if !m.signedOut { Button("Sign Out") { m.askSignOut() } }
                 Button { m.advanced = true } label: { Label("Advanced", systemImage: "gearshape") }
             }
             if !m.needs.isEmpty { permissions }
@@ -35,6 +35,10 @@ struct MainView: View {
         .frame(width: 600)
         .fixedSize(horizontal: false, vertical: true)
         .sheet(isPresented: $m.advanced) { AdvancedView(m: m) }
+        .alert("Sign out on this Mac?", isPresented: $m.signingOut) {
+            Button("Sign Out", role: .destructive) { m.signOut() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Open connections end, and no other Mac can control this one until somebody signs in here again.") }
     }
 
     private func box<V: View>(_ tint: Color = .primary, @ViewBuilder _ v: () -> V) -> some View {
@@ -148,13 +152,17 @@ struct AdvancedView: View {
                         }
                     } header: { Text("Start with a black screen") } footer: { Text("The screens of these Macs turn black as soon as you connect, before they are unlocked. The Black Screen button in the remote window changes this too.").font(.callout).foregroundStyle(.secondary) }
                 }
-                if !m.savedPasswords.isEmpty {
+                if m.rows.contains(where: { m.savedPasswords.contains($0.id) }) {
                     Section {
                         ForEach(m.rows.filter { m.savedPasswords.contains($0.id) }) { r in LabeledContent { Button("Forget") { m.forgetPassword(r.id) } } label: { Text(verbatim: r.name) } }
                     } header: { Text("Saved passwords") } footer: { Text("Used to unlock these Macs when you connect. They are in this Mac's keychain.").font(.callout).foregroundStyle(.secondary) }
                 }
                 Section("Account") {
-                    if m.signedOut { TextField("Server", text: $m.server, prompt: Text(verbatim: "https://remote.example.com")) } else {
+                    if m.signedOut {
+                        // In a form a text field has no border and looks like fixed text.
+                        LabeledContent("Server") { TextField("Server", text: $m.server, prompt: Text(verbatim: "https://remote.example.com")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading) }
+                        Text("Used when you sign in.").font(.callout).foregroundStyle(.secondary)
+                    } else {
                         LabeledContent("Server", value: m.server)
                         Text("Sign out to use another server.").font(.callout).foregroundStyle(.secondary)
                     }

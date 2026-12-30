@@ -33,6 +33,7 @@ final class Model: ObservableObject {
     @Published var connecting = false
     /// Waiting for the user to confirm.
     @Published var removing: Access.Row?
+    @Published var signingOut = false
     /// `build.sh` can set the first one.
     @Published var server = UserDefaults.standard.string(forKey: "server") ?? builtInServer
     static let builtInServer = Bundle.main.object(forInfoDictionaryKey: "NuboDockServer") as? String ?? ""
@@ -113,6 +114,7 @@ final class Model: ObservableObject {
         a.onChange = { [weak self] in self?.changed() }
         a.onRemoved = { [weak self] in $0.forEach { self?.host?.dismiss($0) } }
         a.onStale = { [weak self] in self?.account?.list() }
+        a.signedOut = UserDefaults.standard.bool(forKey: "signedOut")
         access = a
         changed()
     }
@@ -129,7 +131,7 @@ final class Model: ObservableObject {
 
     /// Asks only on a Mac that has controlled another one, and only once if sharing this Mac asks for the same.
     private func checkShortcuts() {
-        let need = sendShortcuts && !Permission.control.given && !needs.contains(.control) && trust?.hosts.contains(where: \.isUsed) == true
+        let need = sendShortcuts && !Permission.control.given && !needs.contains(.control) && access?.signedOut == false && trust?.hosts.contains(where: \.isUsed) == true
         if need != shortcutsNeed { shortcutsNeed = need }
     }
     private func startGrab() { if sendShortcuts, window?.isKeyWindow == true { grab?.start() } }
@@ -207,7 +209,7 @@ final class Model: ObservableObject {
         }
         a.onSignedIn = { [weak self] on in
             UserDefaults.standard.set(on, forKey: "signedIn")
-            if !on { self?.remember(nil, nil) }
+            if on { self?.setSignedOut(false) } else { self?.remember(nil, nil) }
         }
         a.onEnrolled = { [weak self] in self?.remember($0, $1) }
         a.onRevoked = { [weak self] ids in
@@ -259,17 +261,26 @@ final class Model: ObservableObject {
     }
     func cancelSignIn() { account?.cancelSignIn() }
     func reconnect() { account?.connect() }
+    /// Signing out here closes this Mac for the others, so somebody who controls it from far away could not come back.
+    func askSignOut() { if access?.shares == true { signingOut = true } else { signOut() } }
+    /// Ends every session in both directions, and stays that way after opening the app again.
     func signOut() {
         UserDefaults.standard.set(false, forKey: "signedIn")
-        account?.signOut { [weak self] in self?.remember(nil, nil); self?.accountStatus = "Signed out. Macs that are switched on can still control this one on the same network." }
+        connector?.cancel()
+        setSignedOut(true)
+        account?.signOut { [weak self] in self?.remember(nil, nil); self?.accountStatus = "Signed out. Your other Macs and their switches come back when you sign in again with the same account." }
+    }
+    private func setSignedOut(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "signedOut")
+        access?.signedOut = on
     }
 
-    // Sharing this Mac: always while another Mac may control it
+    // Sharing this Mac: always while another Mac may control it, except after signing out
 
     private func share() {
         guard let trust, let access else { return }
-        needs = trust.viewers.isEmpty ? [] : Permission.missing
-        if trust.viewers.isEmpty { stopSharing() } else if needs.isEmpty && host == nil { startSharing(trust) }
+        needs = access.shares ? Permission.missing : []
+        if !access.shares { stopSharing() } else if needs.isEmpty && host == nil { startSharing(trust) }
         access.setState(host != nil ? "ready" : needs.isEmpty ? "off" : "needs_setup")
         if needs.isEmpty { permissionCheck?.invalidate(); permissionCheck = nil } else if permissionCheck == nil {
             permissionCheck = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in if let self, Permission.missing != self.needs { self.share() } }
@@ -548,8 +559,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         app.submenu = NSMenu()
         app.submenu?.addItem(withTitle: "Quit Nubo Dock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         edit.submenu = NSMenu(title: "Edit")
+        edit.submenu?.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.submenu?.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         win.submenu = NSMenu(title: "Window")
         win.submenu?.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         menu.addItem(app); menu.addItem(edit); menu.addItem(win)
