@@ -35,7 +35,17 @@ On the server, create `remote-backend/.env`:
 
 `ALLOWED_USERS` lists who may create an account, separated by commas. Do not set `SIGNUP=open` on a public server yet: the relay has no traffic limit per user. Compose sets `PUBLIC_URL`, `RELAYS` and the ports itself.
 
-`STUN` is a list of STUN servers, `host:port` separated by commas, that the backend gives to the apps. Leave it empty for no direct UDP path.
+`STUN` is a list of STUN servers, `host:port` separated by commas, that the backend gives to the apps. Without it there is no direct UDP path. `compose.yaml` does not start a STUN server. To run one on the same server, create `remote-backend/compose.override.yaml`, which Compose reads by itself:
+
+    services:
+      control:
+        environment:
+          STUN: ${DOMAIN}:3478
+      stun:
+        image: coturn/coturn:4.6.3
+        restart: unless-stopped
+        network_mode: host   # so that it reports the real address and not Docker's
+        command: [--stun-only, --listening-port=3478, --no-cli, --no-tls, --no-dtls, --fingerprint, --log-file=stdout, --simple-log]
 
 ## 5. Start
 
