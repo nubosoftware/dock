@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { WebSocketServer } from "ws";
 import { Auth, HttpError, json } from "./auth.ts";
 import { Channel } from "./channel.ts";
-import type { Config } from "./config.ts";
+import { originOf, type Config } from "./config.ts";
 import { Db } from "./db.ts";
 import { RateLimit } from "./limits.ts";
 import { page } from "./page.ts";
@@ -36,7 +36,7 @@ export function build(cfg: Config, now?: () => number) {
     socket.on("error", () => socket.destroy());
     if (req.url !== "/v1/ws") return void socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
     if (!upgrades.allow(ipOf(req))) return void socket.end("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
-    wss.handleUpgrade(req, socket, head, (ws) => channel.accept(ws));
+    wss.handleUpgrade(req, socket, head, (ws) => channel.accept(ws, originOf(cfg, req)));
   });
   const clean = () => { if (db.purge(now?.() ?? Math.floor(Date.now() / 1000))) channel.refresh(); };
   clean();

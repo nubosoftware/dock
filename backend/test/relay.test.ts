@@ -112,6 +112,56 @@ test("timeouts, session limit and connection rate", async () => {
   } finally { await x.close(); }
 });
 
+/** Joins a host and a viewer of this account. Returns the relay's answer to the viewer. */
+async function as(x: typeof r, acct: string) {
+  const sid = token(16), before = x.stats().waiting, h = dial(x.port, frame(ticket(sid, "host")));
+  await until(() => x.stats().waiting === before + 1);
+  const v = dial(x.port, frame(ticket(sid, "viewer", { acct })));
+  const answer = (await read(v, 1))[0];
+  if (answer === REPLY.joined) await read(h, 1);
+  return { h, v, answer };
+}
+
+test("each account has its own number of connections", async () => {
+  const x = await relay({ accountSessions: 2 }), a = token(16), b = token(16);
+  try {
+    const one = await as(x, a), two = await as(x, a), three = await as(x, a), other = await as(x, b);
+    assert.deepEqual([one.answer, two.answer, three.answer, other.answer], [REPLY.joined, REPLY.joined, REPLY.limit, REPLY.joined]);
+    one.v.destroy(); await until(() => x.stats().sessions === 2);
+    assert.equal((await as(x, a)).answer, REPLY.joined); // a place is free again
+    assert.ok(await pair(x)); // a control service that names no account has no limit
+  } finally { await x.close(); }
+});
+
+test("viewers that wait for their host count too", async () => {
+  const x = await relay({ accountSessions: 1 }), acct = token(16);
+  try {
+    const w = dial(x.port, frame(ticket(token(16), "viewer", { acct })));
+    await until(() => x.stats().waiting === 1);
+    assert.equal(await code(frame(ticket(token(16), "viewer", { acct })), x), REPLY.limit);
+    w.destroy(); await until(() => x.stats().waiting === 0);
+    assert.equal((await as(x, acct)).answer, REPLY.joined);
+  } finally { await x.close(); }
+});
+
+test("an account's traffic is limited for each day, in both directions together", async () => {
+  let t = nowSec();
+  const x = await relay({ accountBytesPerDay: 1_000_000, now: () => t }), a = token(16), b = token(16);
+  try {
+    const one = await as(x, a), other = await as(x, b);
+    one.h.write(Buffer.alloc(600_000)); assert.equal((await read(one.v, 600_000)).length, 600_000);
+    one.v.write(Buffer.alloc(600_000)); one.h.resume(); await until(() => one.v.destroyed && x.stats().sessions === 1);
+    assert.equal((await as(x, a)).answer, REPLY.limit);
+    other.h.write("fine"); assert.equal(String(await read(other.v, 4)), "fine"); // others go on
+    t += 86400;
+    const iat = t, sid = token(16), h = dial(x.port, frame(ticket(sid, "host", { iat, exp: iat + 30 })));
+    await until(() => x.stats().waiting === 1);
+    const v = dial(x.port, frame(ticket(sid, "viewer", { acct: a, iat, exp: iat + 30 })));
+    assert.equal((await read(v, 1))[0], REPLY.joined); // the next day
+    h.destroy();
+  } finally { await x.close(); }
+});
+
 test("a stalled viewer stops the host instead of filling the relay", async () => {
   const { h, v } = await pair(), before = process.memoryUsage().arrayBuffers;
   v.pause();
@@ -145,6 +195,9 @@ test("tickets from the real control service open a session", async () => {
   try {
     const v = await a.ok("connect", { host: b.key.id }), h = await b.wait("session.offer");
     const hs = dial(x.port, frame(h.relay.ticket)), vs = dial(x.port, frame(v.relay.ticket));
+    const claims = (t: string) => JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString());
+    assert.equal(claims(v.relay.ticket).acct, a.user);
+    assert.equal("acct" in claims(h.relay.ticket), false); // the host's side may be someone else, and is not charged
     assert.deepEqual([...await read(hs, 1), ...await read(vs, 1)], [0, 0]);
     hs.write("hi"); assert.equal(String(await read(vs, 2)), "hi");
     hs.destroy(); vs.destroy();

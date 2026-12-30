@@ -18,7 +18,13 @@ services:
     build: .
     command: [node, src/relay-main.ts]
     restart: unless-stopped
-    environment: { RELAY_ID: main, CONTROL_URL: "http://control:8080" }
+    environment:
+      RELAY_ID: main
+      CONTROL_URL: "http://control:8080"
+      # Limits, from .env. Not set means no limit for an account, and 500 connections in all.
+      RELAY_MAX_SESSIONS: ${RELAY_MAX_SESSIONS:-}
+      RELAY_ACCOUNT_SESSIONS: ${RELAY_ACCOUNT_SESSIONS:-}
+      RELAY_ACCOUNT_GB_PER_DAY: ${RELAY_ACCOUNT_GB_PER_DAY:-}
     ports: ["7443:7443"]
     depends_on: [control]
   caddy: # HTTPS with automatic certificates

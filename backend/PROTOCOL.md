@@ -173,7 +173,9 @@ Hosts keep the key of a signed-out device in their trusted list. To take its acc
 
 Compact JWS with `alg: EdDSA` and `typ: rd-ticket+jwt`, signed by the control service. The relay holds only the public key, available as a JWK at `GET /v1/ticket-key`.
 
-Claims: `sid`, `dev`, `role` (`host` or `viewer`), `aud` (relay ID), `iat`, `exp` (30 seconds after issue), `jti`.
+Claims: `sid`, `dev`, `role` (`host` or `viewer`), `aud` (relay ID), `iat`, `exp` (30 seconds after issue), `jti`. The viewer's ticket also has `acct`, the viewer's user ID, which the relay needs for its limits.
+
+**Limits.** A relay can limit how many connections an account has at the same time, and its traffic in a UTC day, both directions together. Both sides are counted for the viewer's account. The relay answers `6` to a viewer over the limit, and closes a running connection when the day's traffic is used up. Direct connections are not counted.
 
 The relay remembers each used `jti` until it expires. A ticket names one relay, so relays do not need shared storage.
 
@@ -248,6 +250,7 @@ A viewer added this way can approve others too. When a stolen viewer is revoked,
 | 3 | `used` | Ticket already used |
 | 4 | `peer_timeout` | The other side did not join in time |
 | 5 | `busy` | Relay is full |
+| 6 | `limit` | The viewer's account has too many relayed connections, or has used up its traffic for today |
 
 Control channel: `not_found`, `offline`, `no_approver`, `busy`, `exists`, `too_many`, `bad_statement`, `rate_limited`, `bad_request`, `internal`. HTTP adds `unauthorized`, `revoked`, `key_in_use`, `too_many_devices`, `unknown_provider`, `bad_redirect_uri` and the sign-in errors above. For a host the user may not know about, the answer is always `not_found`. `rate_limited` means too many messages, or for `access.ask` that the host declined less than 10 minutes ago. `not_found` also covers devices that signed out.
 

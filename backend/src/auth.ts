@@ -2,7 +2,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomInt } from "node:crypto";
 import { b64u, isToken, parseKey, sha256, token, verifyEs256 } from "./crypto.ts";
-import type { Config } from "./config.ts";
+import { originOf, type Config } from "./config.ts";
 import type { Db } from "./db.ts";
 import { Expiring, RateLimit } from "./limits.ts";
 import { Provider, type Identity } from "./oidc.ts";
@@ -78,14 +78,14 @@ export class Auth {
     const v = (req.headers.cookie ?? "").split(/;\s*/).find((c) => c.startsWith(`${this.cookieName}=`))?.slice(this.cookieName.length + 1);
     return isToken(v, 43, 43) ? v : null;
   }
-  private get callbackUrl() { return `${this.cfg.publicUrl}/v1/auth/callback`; }
+  private callbackUrl(req: IncomingMessage) { return `${originOf(this.cfg, req)}/v1/auth/callback`; }
 
   private async begin(req: IncomingMessage, res: ServerResponse, providerName: string | null,
     kind: { kind: "app"; challenge: string; redirect: string; appState: string } | { kind: "device"; deviceCode: string }) {
     const provider = this.providers.get(providerName ?? "");
     if (!provider) throw new HttpError(400, "unknown_provider");
     const browser = this.browser(req) ?? token(), state = token(), nonce = token(), verifier = token();
-    const to = await provider.authUrl(this.callbackUrl, state, nonce, verifier);
+    const to = await provider.authUrl(this.callbackUrl(req), state, nonce, verifier);
     if (!this.pending.set(state, { ...kind, browser, provider, nonce, verifier })) throw new HttpError(503, "busy");
     const secure = this.cookieName === "rd" ? "" : "; Secure";
     res.writeHead(303, { location: to, "cache-control": "no-store", "set-cookie": `${this.cookieName}=${browser}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${secure}` }).end();
@@ -106,7 +106,7 @@ export class Auth {
     const code = q.get("code");
     if (!code) return page(res, 400, "Sign-in cancelled", "<p>Go back to the app to try again.</p>");
     let who: Identity;
-    try { who = await p.provider.exchange(code, this.callbackUrl, p.nonce, p.verifier); }
+    try { who = await p.provider.exchange(code, this.callbackUrl(req), p.nonce, p.verifier); }
     catch (e) { console.error("sign-in failed:", (e as Error).message); return page(res, 502, "Sign-in failed", "<p>Go back to the app and try again.</p>"); }
     const now = Math.floor(Date.now() / 1000);
     let user = this.db.findUser(who.issuer, who.subject);
@@ -146,7 +146,7 @@ export class Auth {
     const userCode = `${raw.slice(0, 4)}-${raw.slice(4)}`, deviceCode = token();
     if (this.userCodes.get(raw) || !this.devices.set(deviceCode, { userCode, challenge: b.code_challenge, name, user: null, email: null, denied: false, lastPoll: -Infinity })
       || !this.userCodes.set(raw, deviceCode)) throw new HttpError(503, "busy");
-    json(res, 200, { device_code: deviceCode, user_code: userCode, verification_uri: `${this.cfg.publicUrl}/device`, expires_in: 600, interval: 5 });
+    json(res, 200, { device_code: deviceCode, user_code: userCode, verification_uri: `${originOf(this.cfg, req)}/device`, expires_in: 600, interval: 5 });
   }
 
   private async devicePoll(req: IncomingMessage, res: ServerResponse) {
@@ -184,7 +184,7 @@ ${[...this.providers.values()].map((p) => `<button name="provider" value="${esc(
     if (!key || !["macos", "windows"].includes(b.platform as string) || typeof b.can_host !== "boolean" || typeof b.code !== "string" || typeof b.code_verifier !== "string") throw new HttpError(400, "bad_request");
     const c = this.codes.take(b.code);
     if (!c || b64u(sha256(b.code_verifier)) !== c.challenge) throw new HttpError(401, "unauthorized");
-    if (!verifyEs256(key.key, `rd-enroll-v1\0${this.cfg.publicUrl}\0${b.code}`, b.sig)) throw new HttpError(401, "unauthorized");
+    if (!verifyEs256(key.key, `rd-enroll-v1\0${originOf(this.cfg, req)}\0${b.code}`, b.sig)) throw new HttpError(401, "unauthorized");
     const now = Math.floor(Date.now() / 1000), old = this.db.device(key.id);
     if (old?.revoked) throw new HttpError(403, "revoked");
     if (old && old.user_id !== c.user) throw new HttpError(409, "key_in_use");

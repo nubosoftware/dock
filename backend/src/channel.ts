@@ -31,7 +31,8 @@ export class Channel {
 
   constructor(cfg: Config, db: Db, now = () => Math.floor(Date.now() / 1000)) { this.cfg = cfg; this.db = db; this.now = now; }
 
-  accept(ws: WebSocket) {
+  /** `origin` is the address that this computer connected to, and has to sign. */
+  accept(ws: WebSocket, origin = this.cfg.publicUrl) {
     const nonce = token();
     let me: string | null = null, seen = performance.now();
     const timer = setTimeout(() => ws.close(4001, "unauthorized"), this.authTimeoutMs);
@@ -52,7 +53,7 @@ export class Channel {
       try { m = JSON.parse(binary ? "" : String(data)); if (!m || typeof m !== "object" || Array.isArray(m)) throw 0; } catch { return ws.close(4002, "bad_request"); }
       if (!me) {
         const d = m.type === "auth" && typeof m.device === "string" ? this.db.device(m.device) : undefined;
-        if (!d || !verifyEs256(parseKey(d.public_key)!.key, `rd-ws-auth-v1\0${this.cfg.publicUrl}\0${nonce}`, m.sig)) return ws.close(4001, "unauthorized");
+        if (!d || !verifyEs256(parseKey(d.public_key)!.key, `rd-ws-auth-v1\0${origin}\0${nonce}`, m.sig)) return ws.close(4001, "unauthorized");
         if (d.revoked) return ws.close(4003, "revoked");
         if (d.left_at) return ws.close(4001, "unauthorized"); // signed out; enrolling again brings it back
         clearTimeout(timer);
@@ -269,7 +270,7 @@ export class Channel {
     if (!this.sessions.set(session, { viewer: d.id, host: h.id })) throw new Refuse("busy");
     const offer = (dev: Device, peer: Device, r: "host" | "viewer") => ({
       session, purpose, role: r, stun: this.cfg.stun, peer: peer.id, peer_key: peer.public_key, peer_name: peer.name,
-      relay: relay ? { ...relay, ticket: signJws("rd-ticket+jwt", { sid: session, dev: dev.id, role: r, aud: relay.id, iat: now, exp: now + TICKET_LIFE, jti: token(16) }, this.cfg.ticketKey) } : null,
+      relay: relay ? { ...relay, ticket: signJws("rd-ticket+jwt", { sid: session, dev: dev.id, role: r, aud: relay.id, iat: now, exp: now + TICKET_LIFE, jti: token(16), ...(r === "viewer" ? { acct: d.user_id } : {}) }, this.cfg.ticketKey) } : null,
     });
     this.db.audit(now, purpose === "pair" ? "pair.offered" : "connect.offered", { user: d.user_id, device: d.id, target: h.id, org: statements[0]?.org });
     this.push(h.id, { type: "session.offer", ...offer(h, d, "host"), organizations: purpose === "pair" ? [] : statements });

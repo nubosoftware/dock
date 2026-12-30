@@ -6,7 +6,7 @@ import test, { after, before } from "node:test";
 import { fromEnv } from "../src/config.ts";
 import { b64u, parseKey, sha256, token } from "../src/crypto.ts";
 import { google, microsoft } from "../src/oidc.ts";
-import { newKey, sigOf, start, type Srv } from "./helpers.ts";
+import { Client, newKey, sigOf, start, type Srv } from "./helpers.ts";
 
 let s: Srv;
 before(async () => { s = await start(); });
@@ -173,6 +173,33 @@ test("configuration", () => {
     assert.deepEqual(c.signup, ["a@x.com", "https://i|S"]);
     assert.equal(statSync(`${dir}/d/ticket-key.pem`).mode & 0o777, 0o600);
     assert.ok(fromEnv(env).ticketKey.equals(c.ticketKey));
-    for (const bad of [{ PUBLIC_URL: "http://r.example.com" }, { PUBLIC_URL: "https://r.example.com/x" }, { GOOGLE_CLIENT_SECRET: "" }, { GOOGLE_CLIENT_ID: "" }, { RELAYS: "x" }, { RELAYS: "a=http://h:1" }]) assert.throws(() => fromEnv({ ...env, ...bad }));
+    assert.deepEqual(c.otherUrls, []);
+    assert.deepEqual(fromEnv({ ...env, OTHER_URLS: "https://Old.example.com:9743, https://b.example.com/" }).otherUrls, ["https://old.example.com:9743", "https://b.example.com"]);
+    for (const bad of [{ OTHER_URLS: "old.example.com" }, { OTHER_URLS: "http://old.example.com" }, { OTHER_URLS: "https://old.example.com/x" }, { PUBLIC_URL: "http://r.example.com" }, { PUBLIC_URL: "https://r.example.com/x" }, { GOOGLE_CLIENT_SECRET: "" }, { GOOGLE_CLIENT_ID: "" }, { RELAYS: "x" }, { RELAYS: "a=http://h:1" }]) assert.throws(() => fromEnv({ ...env, ...bad }));
   } finally { rmSync(dir, { recursive: true }); }
+});
+
+test("a second address works like the first, and neither accepts the other's signatures", async () => {
+  const t = await start({ otherUrls: [] }), other = t.url.replace("127.0.0.1", "localhost");
+  t.cfg.otherUrls!.push(other);
+  try {
+    const enroll = async (at: string, signed: string) => {
+      const key = newKey(), v = token(), first = await t.fetch(at + t.startUrl(b64u(sha256(v))));
+      const { res, callback } = await t.signIn(first, "two");
+      assert.ok(callback.startsWith(`${at}/v1/auth/callback?`), callback); // back to where the cookie is
+      const c = new URL(res.headers.get("location")!).searchParams.get("code")!;
+      return { key, r: await t.post(`${at}/v1/devices`, t.enrollBody(key, c, v, { sig: sigOf(key, `rd-enroll-v1\0${signed}\0${c}`) })) };
+    };
+    const a = await enroll(t.url, t.url), b = await enroll(other, other);
+    assert.deepEqual([a.r.status, b.r.status], [200, 200]);
+    assert.equal((await a.r.json() as any).user, (await b.r.json() as any).user);
+    assert.equal((await enroll(other, t.url)).r.status, 401);
+    for (const [at, signed, fine] of [[t.url, t.url, true], [other, other, true], [other, t.url, false], [t.url, other, false], [other, "https://evil.example.com", false]] as const) {
+      const c = new Client(at, b.key, signed);
+      if (fine) await c.wait("ready"); else assert.equal(await c.closeCode(), 4001);
+      c.ws.terminate();
+    }
+    const d = await (await t.post(`${other}/v1/auth/device`, { name: "mini", code_challenge: b64u(sha256(token())) })).json() as any;
+    assert.equal(d.verification_uri, `${other}/device`);
+  } finally { await t.stop(); }
 });
