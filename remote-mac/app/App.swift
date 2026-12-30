@@ -72,7 +72,13 @@ final class Model: ObservableObject {
     private var closer: WindowCloser?, route = "", coverButton: TitleButton?, unlockButton: TitleButton?, fitButton: TitleButton?
     /// The other Mac's screen should fit the window, also after connecting again. `fitted` is the last size sent.
     private var fits = false, fitted: CGSize?, fitTimer: Timer?
-    /// Macs whose screens turn black as soon as this one connects, by device ID.
+    /// Macs whose screen fits the window from the start, by device ID. The button changes it.
+    private var startsFitted = Set(UserDefaults.standard.stringArray(forKey: "startsFitted") ?? []) { didSet { UserDefaults.standard.set(startsFitted.sorted(), forKey: "startsFitted") } }
+    /// The user clicked for a black screen. Remembered once the screen is black.
+    private var blackClicked = false
+    /// The Mac that `window` shows.
+    private var windowID = ""
+    /// Macs whose screens turn black as soon as this one connects, by device ID. The button changes it too.
     @Published var startsBlack = Set(UserDefaults.standard.stringArray(forKey: "startsBlack") ?? []) { didSet { UserDefaults.standard.set(startsBlack.sorted(), forKey: "startsBlack") } }
     /// Those that this Mac may control.
     var controlled: [Access.Row] { rows.filter { r in r.action == .connect || trust?.hosts.contains { $0.id == r.id && $0.isUsed } == true } }
@@ -327,8 +333,8 @@ final class Model: ObservableObject {
     func connect(_ r: Access.Row) { connect(trust?.hosts.first { $0.key == r.key } ?? Device(key: r.key, name: r.name)) }
     private func connect(_ d: Device) {
         connector?.onEnd = { _ in }; connector?.cancel(); connector = nil
-        grab = nil; fits = false
-        window?.delegate = nil; window?.close(); window = nil
+        grab = nil; fits = startsFitted.contains(d.id); blackClicked = false
+        closeWindow()
         guard let trust else { return }
         connecting = true; viewFailed = false
         let direct = { [weak self] () -> NWEndpoint? in
@@ -368,15 +374,16 @@ final class Model: ObservableObject {
             if c.notAllowed { self.access?.wasRefused(d.id) }
             self.connector = nil; self.viewing = nil; self.grab = nil
             views = []; shown = nil
-            self.window?.delegate = nil
-            self.window?.close()
-            self.window = nil
+            self.closeWindow()
         }
         c.start()
     }
 
     /// Called when the app quits.
-    func quits() { host?.lockIfCovered() }
+    func quits() { keepFrame(); host?.lockIfCovered() }
+
+    private func keepFrame() { if let window { RemoteFrame.keep(window, windowID) } }
+    private func closeWindow() { keepFrame(); window?.delegate = nil; window?.close(); window = nil }
 
     /// Also for a moment in the title of the remote window, because the main window may be behind it.
     private func clipSkipped(_ why: String) {
@@ -398,8 +405,14 @@ final class Model: ObservableObject {
         w.subtitle = route.rawValue
         self.route = route.rawValue
         shownViewer = view.viewer
+        windowID = id
+        if old == nil {
+            w.center()
+            // The first time, the window gets the shape of the other Mac's screen.
+            if !RemoteFrame.restore(w, id) && !fits { view.onFirstPicture = { [weak w] size in DispatchQueue.main.async { if let w { RemoteFrame.shape(w, size) } } } }
+        }
         w.contentView = view
-        let c = WindowCloser(closed: { [weak self] in self?.connector?.cancel() }, focused: { [weak self, weak view] in view?.viewer.focus(true); self?.startGrab() }, blurred: { [weak self, weak view] in
+        let c = WindowCloser(closed: { [weak self] in self?.keepFrame(); self?.connector?.cancel() }, sized: { [weak self] in self?.keepFrame() }, focused: { [weak self, weak view] in view?.viewer.focus(true); self?.startGrab() }, blurred: { [weak self, weak view] in
             self?.grab?.stop()
             view?.releaseAll(); view?.viewer.focus(false)
             if let self, self.window?.subtitle == Self.grabOff { self.window?.subtitle = self.route }
@@ -409,19 +422,23 @@ final class Model: ObservableObject {
         closer = c
         window = w
         if old == nil {
-            let black = TitleButton.cover { [weak self] in if let self { self.shownViewer?.setCover(self.coverButton?.on != true) } }
+            let black = TitleButton.cover { [weak self] in
+                guard let self else { return }
+                self.blackClicked = self.coverButton?.on != true
+                if !self.blackClicked { self.startsBlack.remove(id) }
+                self.shownViewer?.setCover(self.blackClicked)
+            }
             let fit = TitleButton.fit { [weak self] in
                 guard let self else { return }
                 self.fits = self.fitButton?.on != true
                 self.fitted = nil
-                if self.fits { self.fit() } else { self.shownViewer?.setScreen(nil) }
+                if self.fits { self.fit() } else { self.startsFitted.remove(id); self.shownViewer?.setScreen(nil) }
             }
             let open = TitleButton.unlock { unlock.click() }
             for b in [black, fit, open] { w.addTitlebarAccessoryViewController(b) }
             coverButton = black; fitButton = fit; unlockButton = open
             w.isReleasedWhenClosed = false
             w.collectionBehavior = [.fullScreenPrimary]
-            w.center()
             w.makeKeyAndOrderFront(nil)
         }
         hideButtons()
@@ -438,29 +455,35 @@ final class Model: ObservableObject {
         let v = view.viewer
         func now<T>(_ f: @escaping (T) -> Void) -> (T) -> Void { { [weak self, weak v] s in DispatchQueue.main.async { if let self, let v, self.shownViewer === v { f(s) } } } }
         // Also after connecting again: that Mac shows its screens after a while, and then it is locked.
-        var black = startsBlack.contains(id)
-        unlock.waitsForCover = black
+        var start = StartUp(black: startsBlack.contains(id))
+        unlock.waitsForCover = start.black
+        fitted = nil
+        let fitFirst = { [weak self] in if let self, self.fits, self.fitted == nil, start.mayFit { self.fit() } }
         v.watchCover(now { [weak self, weak v] s in
             self?.coverButton?.isHidden = !s.can
             self?.coverButton?.on = s.on
             if s.failed { self?.say("The other Mac cannot make all of its screens black.") }
-            if s.on || s.failed { black = false; unlock.covered(s.on) } else if black && s.can { black = false; v?.setCover(true) }
+            if s.on, let self, self.blackClicked { self.startsBlack.insert(id) }
+            if s.on || s.failed { self?.blackClicked = false }
+            if start.covers(s) { v?.setCover(true) }
+            if s.on || s.failed { unlock.covered(s.on) }
+            fitFirst()
         })
-        v.watchLock(now { unlock.heard($0) })
+        v.watchLock(now { start.lock = $0; unlock.heard($0); fitFirst() })
         view.onResize = { [weak self] in
-            guard let self, self.fits else { return }
+            guard let self, self.fits, self.fitted != nil else { return }
             self.fitTimer?.invalidate()
             // Once the user has let go of the window's edge.
             self.fitTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in self?.fit() }
         }
-        fitted = nil
-        v.watchScreen(now { [weak self, weak view] s in
+        v.watchScreen(now { [weak self] s in
             guard let self else { return }
             self.fitButton?.isHidden = !s.can
             self.fitButton?.on = s.on
-            view?.free = s.on
+            if s.on && self.fits { self.startsFitted.insert(id) }
             if s.failed { self.fits = false; self.say("The other Mac could not make a virtual screen.") }
-            if s.can && self.fits && self.fitted == nil { self.fit() }
+            start.screen = s
+            fitFirst()
         })
     }
     private func fit() {
@@ -473,9 +496,43 @@ final class Model: ObservableObject {
     private static let grabOff = "Shortcuts work on this Mac. \(KeyGrab.wayOut) sends them to the other one again."
 }
 
+/// What a new connection does by itself, one after the other: black screens, unlocking, the virtual screen. The lock screen may be
+/// drawn again when the screens change, and a password that is being typed would be cut off.
+struct StartUp {
+    /// The screens still have to turn black.
+    var black: Bool
+    var lock = Viewer.LockState(), screen = Viewer.ScreenState()
+    private var asked = false
+    init(black: Bool) { self.black = black }
+    /// True when the viewer should ask for black screens now.
+    mutating func covers(_ s: Viewer.CoverState) -> Bool {
+        if s.on || s.failed { black = false }
+        guard black, s.can, !asked else { return false }
+        asked = true
+        return true
+    }
+    var mayFit: Bool { screen.can && !black && !(lock.can && lock.locked) }
+}
+
+/// The remote window's place and size, for each Mac. In full screen the one from before stays.
+enum RemoteFrame {
+    private static func name(_ id: String) -> String { "remote \(id)" }
+    static func keep(_ w: NSWindow, _ id: String) { if !w.styleMask.contains(.fullScreen) { w.saveFrame(usingName: name(id)) } }
+    static func restore(_ w: NSWindow, _ id: String) -> Bool { w.setFrameUsingName(name(id)) }
+    /// As large as fits into the window now, without black bars.
+    static func shape(_ w: NSWindow, _ picture: CGSize) {
+        guard !w.styleMask.contains(.fullScreen), let now = w.contentView?.bounds, picture.width > 0, picture.height > 0 else { return }
+        let k = min(now.width / picture.width, now.height / picture.height)
+        w.setContentSize(NSSize(width: (picture.width * k).rounded(), height: (picture.height * k).rounded()))
+        w.center()
+    }
+}
+
 final class WindowCloser: NSObject, NSWindowDelegate {
-    let closed: () -> Void, focused: () -> Void, blurred: () -> Void
-    init(closed: @escaping () -> Void, focused: @escaping () -> Void, blurred: @escaping () -> Void) { self.closed = closed; self.focused = focused; self.blurred = blurred }
+    let closed: () -> Void, sized: () -> Void, focused: () -> Void, blurred: () -> Void
+    init(closed: @escaping () -> Void, sized: @escaping () -> Void, focused: @escaping () -> Void, blurred: @escaping () -> Void) { self.closed = closed; self.sized = sized; self.focused = focused; self.blurred = blurred }
+    func windowDidEndLiveResize(_ n: Notification) { sized() }
+    func windowWillEnterFullScreen(_ n: Notification) { sized() }
     func windowDidBecomeKey(_ n: Notification) { focused() }
     func windowWillClose(_ n: Notification) { closed() }
     func windowDidResignKey(_ n: Notification) { blurred() }

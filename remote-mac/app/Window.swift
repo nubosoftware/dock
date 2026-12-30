@@ -146,7 +146,7 @@ struct AdvancedView: View {
                         ForEach(m.controlled) { r in
                             Toggle(isOn: Binding(get: { m.startsBlack.contains(r.id) }, set: { if $0 { m.startsBlack.insert(r.id) } else { m.startsBlack.remove(r.id) } })) { Text(verbatim: r.name) }
                         }
-                    } header: { Text("Start with a black screen") } footer: { Text("The screens of these Macs turn black as soon as you connect, before they are unlocked.").font(.callout).foregroundStyle(.secondary) }
+                    } header: { Text("Start with a black screen") } footer: { Text("The screens of these Macs turn black as soon as you connect, before they are unlocked. The Black Screen button in the remote window changes this too.").font(.callout).foregroundStyle(.secondary) }
                 }
                 if !m.savedPasswords.isEmpty {
                     Section {

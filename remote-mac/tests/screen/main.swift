@@ -42,4 +42,25 @@ h.stop(); wait(2) { !fake.log.isEmpty }; ok(fake.log == ["none"], "gone when sha
 h = host(47242, control: false); a = See(47242); pause(0.4); a.v.setScreen(real); pause(0.3); ok(a.up && !a.s.can && fake.log.isEmpty, "not for a viewer that may only look"); h.stop()
 h = host(47243, can: false); a = See(47243); pause(0.4); ok(a.up && !a.s.can, "not offered where macOS cannot do it"); h.stop()
 ok(VirtualScreen.available, "this macOS can do it")
+
+print("--- what a connection does by itself")
+typealias C = Viewer.CoverState; typealias L = Viewer.LockState; typealias S = Viewer.ScreenState
+var u = StartUp(black: true); ok(!u.covers(C()) && !u.mayFit, "nothing before the host says what it can do")
+ok(u.covers(C(can: true)), "black comes first"); u.lock = L(can: true, locked: true); u.screen = S(can: true); ok(!u.covers(C(can: true)) && !u.mayFit, "asked for once, and the virtual screen waits for it")
+_ = u.covers(C(can: true, on: true)); ok(!u.mayFit, "and for unlocking"); u.lock.locked = false; ok(u.mayFit, "then it comes")
+u = StartUp(black: true); _ = u.covers(C(can: true)); _ = u.covers(C(can: true, failed: true)); u.screen = S(can: true); ok(u.mayFit, "also when the screens did not turn black"); ok(!u.covers(C(can: true)), "which is not tried again")
+u = StartUp(black: false); u.lock = L(can: false, locked: true); u.screen = S(can: true); ok(!u.covers(C(can: true)) && u.mayFit, "without a black screen, and where this Mac cannot unlock")
+
+print("--- the window")
+func window() -> NSWindow { let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false); w.isReleasedWhenClosed = false; return w }
+let id = "test-\(UUID().uuidString)"
+var w1 = window(); ok(!RemoteFrame.restore(w1, id), "nothing is remembered for a new Mac")
+h = host(47244); let v = Viewer(), view = RemoteView(viewer: v); var first: [CGSize] = []
+view.onFirstPicture = { first.append($0) }; w1.contentView = view
+v.connect(to: .hostPort(host: "127.0.0.1", port: 47244), identity: vt.identity, hostKey: ht.identity.publicKey); wait(5) { !first.isEmpty }; pause(0.3)
+ok(first == [CGSize(width: 640, height: 360)], "the first picture tells its size, once"); RemoteFrame.shape(w1, first.first ?? .zero); ok(w1.contentView!.bounds.size == CGSize(width: 1280, height: 720), "a new window gets its shape")
+ok(w1.contentAspectRatio == .zero, "and may have any other shape later"); v.close(); h.stop()
+w1.setFrame(NSRect(x: 60, y: 90, width: 700, height: 640), display: false); let kept = w1.frame; RemoteFrame.keep(w1, id)
+var w2 = window(); ok(RemoteFrame.restore(w2, id) && w2.frame == kept, "place and size come back"); w2 = window(); ok(!RemoteFrame.restore(w2, id + "x"), "for that Mac only")
+NSWindow.removeFrame(usingName: "remote \(id)")
 print(bad == 0 ? "ALL OK" : "\(bad) FAILED"); exit(bad == 0 ? 0 : 1)

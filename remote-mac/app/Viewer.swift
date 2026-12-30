@@ -421,13 +421,8 @@ final class RemoteView: NSView {
     private var remoteCursor = NSCursor.arrow
     private static let noCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }, hotSpot: .zero)
     private var controls: Bool { hostPointer.state & 2 != 0 }
-    /// The other Mac's screen follows the window, so the window may have any shape.
-    var free = false {
-        didSet {
-            guard free != oldValue, let window else { return }
-            if free { window.contentResizeIncrements = NSSize(width: 1, height: 1) } else { window.contentAspectRatio = picture }
-        }
-    }
+    /// Once, with the picture's size in pixels.
+    var onFirstPicture: (CGSize) -> Void = { _ in }
     var onResize: () -> Void = {}
     /// False after the connection was lost. A new connection gets a new view.
     private var live = true
@@ -508,15 +503,15 @@ final class RemoteView: NSView {
             self.last = image
             self.note.isHidden = true
             self.showLastInWindow()
-            if self.picture != size { self.picture = size; if !self.free { self.window?.contentAspectRatio = size }; self.placePointer(); self.updateCursor() }
+            if self.picture != size { self.picture = size; self.placePointer(); self.updateCursor() }
         }
     }
 
     /// The first picture can come before the window, and a still screen sends no second one.
     private func showLastInWindow() {
-        guard let window, let last, !shownInWindow else { return }
+        guard window != nil, let last, !shownInWindow else { return }
         shownInWindow = true
-        if !free { window.contentAspectRatio = CGSize(width: CVPixelBufferGetWidth(last), height: CVPixelBufferGetHeight(last)) }
+        onFirstPicture(CGSize(width: CVPixelBufferGetWidth(last), height: CVPixelBufferGetHeight(last)))
         show(last)
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); showLastInWindow() }
