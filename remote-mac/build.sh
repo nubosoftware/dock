@@ -22,7 +22,7 @@ if [ "$(cat "$STAMP" 2>/dev/null)" != "$DEPS_KEY" ]; then
     || { tail -30 "$D/mbedtls.log"; echo "error: building Mbed TLS failed, see $D/mbedtls.log"; exit 1; }
   # libdatachannel includes the Mbed TLS headers too, so it needs the same user config.
   cmake -S third_party/libdatachannel -B "$D/build-ldc" $COMMON $LDC_FLAGS \
-      "-DCMAKE_C_FLAGS=-DMBEDTLS_USER_CONFIG_FILE=\\\"$UC\\\"" "-DCMAKE_CXX_FLAGS=-DMBEDTLS_USER_CONFIG_FILE=\\\"$UC\\\"" > "$D/ldc.log" 2>&1 \
+      "-DCMAKE_C_FLAGS=-DMBEDTLS_USER_CONFIG_FILE=\\\"$UC\\\" $MAP" "-DCMAKE_CXX_FLAGS=-DMBEDTLS_USER_CONFIG_FILE=\\\"$UC\\\" $MAP" > "$D/ldc.log" 2>&1 \
     && cmake --build "$D/build-ldc" -j8 --target datachannel-static >> "$D/ldc.log" 2>&1 \
     || { tail -30 "$D/ldc.log"; echo "error: building libdatachannel failed, see $D/ldc.log"; exit 1; }
   printf '%s\n' "$DEPS_KEY" > "$STAMP"
@@ -38,7 +38,8 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>CFBundleExecutable</key><string>NuboDock</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <!-- Plain HTTP only for a development server on this Mac. The app itself refuses it elsewhere. -->

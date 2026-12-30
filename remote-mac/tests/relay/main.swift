@@ -89,6 +89,8 @@ func bridge(_ r: (endpoint: NWEndpoint, tls: Bool, ticket: Data), _ secs: Double
 var s = seat()!.relay!; var broken = s.ticket; broken[broken.count - 9] ^= 1; ok(bridge((s.endpoint, false, broken)) == "bad_ticket", "changed ticket: \(relayReason("bad_ticket"))")
 s = seat()!.relay!; let first = bridge(s); ok(first == "joined" && bridge(s) == "used", "used ticket: \(relayReason("used"))")
 ok(bridge((at(1), false, s.ticket)) == "relay_unreachable", relayReason("relay_unreachable")); ok(bridge((s.endpoint, false, Data(count: 3000))) == "bad_ticket", "a ticket that is too long is not sent")
+let full = try NWListener(using: .tcp, on: .any); full.newConnectionHandler = { c in c.start(queue: .global()); c.receive(minimumIncompleteLength: 6, maximumLength: 4096) { _, _, _, _ in c.send(content: Data([6]), completion: .contentProcessed { _ in }) } }; full.start(queue: .global()); wait(2) { (full.port?.rawValue ?? 0) != 0 }
+ok(bridge((at(full.port!.rawValue), false, s.ticket)) == "limit" && relayReason("limit").contains("limit for the relay"), "an account over its limit is told so: \(relayReason("limit"))"); full.cancel()
 s = seat()!.relay!; let outer = bridge((s.endpoint, true, s.ticket), 15); ok(outer != nil && outer != "joined", "a relay that should use TLS but does not: \(outer ?? "nothing")")
 
 // Other side missing. Both of these take the relay's 10 seconds, so they run together with the backpressure check.

@@ -27,6 +27,7 @@ func relayReason(_ code: String) -> String {
     case "used": text = "The relay said the ticket was already used"
     case "peer_timeout": text = "The other Mac did not join the relay in time"
     case "busy": text = "The relay or the server is full"
+    case "limit": text = "Your account has reached this server's limit for the relay. Try again later. Direct connections have no limit"
     case "offline": text = "The other Mac is not connected to the server"
     case "not_found": text = "The server does not know that Mac, or your account may not use it"
     case "no_relay": text = "The server has no relay set up"
@@ -151,7 +152,7 @@ final class RelayBridge {
                 self.remote.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] d, _, _, _ in
                     guard let self, !self.over else { return }
                     guard let b = d?.first else { return self.end("relay_closed") }
-                    guard b == 0 else { return self.end([1: "bad_ticket", 2: "expired", 3: "used", 4: "peer_timeout", 5: "busy"][b] ?? "relay_\(b)") }
+                    guard b == 0 else { return self.end([1: "bad_ticket", 2: "expired", 3: "used", 4: "peer_timeout", 5: "busy", 6: "limit"][b] ?? "relay_\(b)") }
                     self.joined = true
                     then()
                 }
