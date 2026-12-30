@@ -128,9 +128,11 @@ There is more in [the app's README](remote-mac/README.md#limits).
 
 ## What is where
 
+The app is Swift, with a small core in [Blood](https://github.com/anomalyco/blood) for the message format and video pacing. The core has no macOS code, so that a Windows app can use it too.
+
 | Folder | What |
 |---|---|
-| [`remote-mac/`](remote-mac/README.md) | The Mac app, in Swift, with a core in Blood that has no macOS code |
+| [`remote-mac/`](remote-mac/README.md) | The Mac app, in Swift and Blood |
 | [`backend/`](backend/README.md) | The server and the relay, in TypeScript on Node.js |
 | [`backend/PROTOCOL.md`](backend/PROTOCOL.md) | What the app and the server agree on |
 | `tilediff/` | A measurement of finding changed parts of the screen, in Blood and C |
