@@ -33,6 +33,26 @@ final class Viewer {
     private var hostDrags = false
     /// Files are being dragged on the host.
     var onDrag: (FileFetch) -> Void = { _ in }
+    /// Black screens on the host.
+    struct CoverState: Equatable { var can = false, on = false, failed = false }
+    private var coverState = CoverState(), onCover: (CoverState) -> Void = { _ in }
+    /// Calls `f` now and after each change, on this viewer's queue.
+    func watchCover(_ f: @escaping (CoverState) -> Void) { queue.async { self.onCover = f; f(self.coverState) } }
+    func setCover(_ on: Bool) { queue.async { if self.coverState.can { self.peer?.send(kind: MSG_COVER, flags: UInt32(on ? COVER_ON : COVER_OFF)) } } }
+    /// The host's virtual screen.
+    struct ScreenState: Equatable { var can = false, on = false, failed = false }
+    private var screenState = ScreenState(), onScreen: (ScreenState) -> Void = { _ in }
+    func watchScreen(_ f: @escaping (ScreenState) -> Void) { queue.async { self.onScreen = f; f(self.screenState) } }
+    /// In points, or nil for none.
+    func setScreen(_ size: CGSize?, retina: Bool = true) {
+        let id = size.map { UInt32(max(640, min(3840, $0.width))) << 16 | UInt32(max(400, min(2400, $0.height))) } ?? 0
+        queue.async { if self.screenState.can { self.peer?.send(kind: MSG_SCREEN, flags: retina ? 1 : 0, id: id) } }
+    }
+    /// The host's lock screen. `wrong`: the last password did not unlock it. `untyped`: it could not be typed.
+    struct LockState: Equatable { var can = false, locked = false, wrong = false, untyped = false }
+    private var lockState = LockState(), onLock: (LockState) -> Void = { _ in }
+    func watchLock(_ f: @escaping (LockState) -> Void) { queue.async { self.onLock = f; f(self.lockState) } }
+    func unlock(_ password: String) { queue.async { if self.lockState.can { self.peer?.send(kind: MSG_UNLOCK, body: Data(password.utf8)) } } }
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     /// False when the host ended the session on purpose.
     private(set) var mayReturn = true
@@ -157,7 +177,16 @@ final class Viewer {
         }
     }
 
-    func close() { queue.async { self.peer?.close("") } }
+    /// `then` is called when whatever carries the connection may end too.
+    func close(then: @escaping () -> Void = {}) {
+        queue.async { [self] in
+            guard let peer, coverState.on || screenState.on else { self.peer?.close(""); return then() }
+            // The host need not wait for this Mac to come back.
+            if coverState.on { peer.send(kind: MSG_COVER, flags: UInt32(COVER_LEAVE)) }
+            if screenState.on { peer.send(kind: MSG_SCREEN) }
+            queue.asyncAfter(deadline: .now() + 0.3) { [self] in self.peer?.close(""); then() }
+        }
+    }
 
     func send(_ e: rd_Input) {
         queue.async { [self] in
@@ -195,7 +224,15 @@ final class Viewer {
         case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
         case Int(MSG_FILE_GET): clipboard?.asked(h, body)
         case Int(MSG_FILE_PART): clipboard?.part(h, body)
-        case Int(MSG_PING): hostDrags = h.flags & 1 != 0
+        case Int(MSG_PING):
+            hostDrags = h.flags & UInt32(PING_DRAGS) != 0
+            // A failure is told once, right after it was asked for.
+            let s = CoverState(can: h.flags & UInt32(PING_COVERS) != 0, on: h.flags & UInt32(PING_COVERED) != 0, failed: h.flags & UInt32(PING_COVER_FAILED) != 0)
+            if s != coverState { coverState = s; onCover(s) }
+            let l = LockState(can: h.flags & UInt32(PING_UNLOCKS) != 0, locked: h.flags & UInt32(PING_LOCKED) != 0, wrong: h.flags & UInt32(PING_WRONG) != 0, untyped: h.flags & UInt32(PING_UNTYPED) != 0)
+            if l != lockState { lockState = l; onLock(l) }
+            let v = ScreenState(can: h.flags & UInt32(PING_SCREENS) != 0, on: h.flags & UInt32(PING_VIRTUAL) != 0, failed: h.flags & UInt32(PING_VIRTUAL_FAILED) != 0)
+            if v != screenState { screenState = v; onScreen(v) }
         case Int(MSG_SHAPE): if let (image, s) = readShape(body) { onShape(image, s) }
         default: break
         }
@@ -384,6 +421,16 @@ final class RemoteView: NSView {
     private var remoteCursor = NSCursor.arrow
     private static let noCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }, hotSpot: .zero)
     private var controls: Bool { hostPointer.state & 2 != 0 }
+    /// The other Mac's screen follows the window, so the window may have any shape.
+    var free = false {
+        didSet {
+            guard free != oldValue, let window else { return }
+            if free { window.contentResizeIncrements = NSSize(width: 1, height: 1) } else { window.contentAspectRatio = picture }
+        }
+    }
+    var onResize: () -> Void = {}
+    /// False after the connection was lost. A new connection gets a new view.
+    private var live = true
 
     init(viewer: Viewer) {
         self.viewer = viewer
@@ -461,7 +508,7 @@ final class RemoteView: NSView {
             self.last = image
             self.note.isHidden = true
             self.showLastInWindow()
-            if self.picture != size { self.picture = size; self.window?.contentAspectRatio = size; self.placePointer(); self.updateCursor() }
+            if self.picture != size { self.picture = size; if !self.free { self.window?.contentAspectRatio = size }; self.placePointer(); self.updateCursor() }
         }
     }
 
@@ -469,7 +516,7 @@ final class RemoteView: NSView {
     private func showLastInWindow() {
         guard let window, let last, !shownInWindow else { return }
         shownInWindow = true
-        window.contentAspectRatio = CGSize(width: CVPixelBufferGetWidth(last), height: CVPixelBufferGetHeight(last))
+        if !free { window.contentAspectRatio = CGSize(width: CVPixelBufferGetWidth(last), height: CVPixelBufferGetHeight(last)) }
         show(last)
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); showLastInWindow() }
@@ -480,6 +527,7 @@ final class RemoteView: NSView {
         video.frame = bounds
         CATransaction.commit()
         placePointer()
+        onResize()
     }
 
     private var videoRect: CGRect { AVMakeRect(aspectRatio: picture, insideRect: bounds) }
@@ -547,6 +595,7 @@ final class RemoteView: NSView {
     }
     /// Keeps the last picture, dimmed, while the connection is made again.
     func lost() {
+        live = false
         forgetDrag()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         video.opacity = 0.35
@@ -585,8 +634,15 @@ final class RemoteView: NSView {
         return true
     }
     override func flagsChanged(with e: NSEvent) {
-        let bits: [UInt16: NSEvent.ModifierFlags] = [54: .command, 55: .command, 56: .shift, 60: .shift, 58: .option, 61: .option, 59: .control, 62: .control, 57: .capsLock, 63: .function]
-        guard let bit = bits[e.keyCode] else { return }
-        send(e.modifierFlags.contains(bit) ? IN_KEY_DOWN : IN_KEY_UP, e, code: Int(e.keyCode))
+        guard !KeyGrab.sent(e), let down = KeyGrab.modifierDown(Int(e.keyCode), UInt64(e.modifierFlags.rawValue)) else { return }
+        send(down ? IN_KEY_DOWN : IN_KEY_UP, e, code: Int(e.keyCode))
+    }
+
+    /// Sends the shortcuts that macOS would keep for itself. `changed` is told when the user takes them back, and gives them again.
+    func grab(changed: @escaping (Bool) -> Void) -> KeyGrab {
+        KeyGrab(ready: { [weak self] in self.map { $0.live && $0.controls && $0.window?.isKeyWindow == true } ?? false }, send: { [weak self] kind, code, mods in
+            guard let self else { return }
+            self.viewer.send(rd_Input(kind: UInt32(kind), x: self.place.0, y: self.place.1, code: UInt32(code), mods: mods, clicks: 0, dx: 0, dy: 0))
+        }, changed: { [weak self] on in if !on { self?.releaseAll() }; changed(on) })
     }
 }

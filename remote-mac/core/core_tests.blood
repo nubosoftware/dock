@@ -375,6 +375,19 @@ test "only the viewer takes over a drag" {
     assert length_ok(DRAG, true, 0) && !length_ok(DRAG, false, 0) && !length_ok(DRAG, true, 1)
 }
 
+test "only the viewer asks for a black screen" {
+    assert length_ok(COVER, true, 0) && !length_ok(COVER, false, 0) && !length_ok(COVER, true, 1)
+}
+
+test "only the viewer asks for a virtual screen" {
+    assert length_ok(SCREEN, true, 0) && !length_ok(SCREEN, false, 0) && !length_ok(SCREEN, true, 1)
+}
+
+test "only the viewer sends a password, and not an endless one" {
+    assert length_ok(UNLOCK, true, 1) && length_ok(UNLOCK, true, 1024)
+    assert !length_ok(UNLOCK, true, 0) && !length_ok(UNLOCK, true, 1025) && !length_ok(UNLOCK, false, 8)
+}
+
 test "fingerprint messages come from either side and are exactly 64 bytes" {
     let b: [u8; 24] = [0u8; 24]
     let g = blank_header()

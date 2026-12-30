@@ -1,6 +1,61 @@
 #include "../build/rd_core.h"
 #include "../third_party/libdatachannel/include/rtc/rtc.h"
 // Same values as core/wire.blood.
-enum { MSG_CONFIG = 1, MSG_FRAME = 2, MSG_ACK = 3, MSG_EVENT = 4, MSG_KEY_REQUEST = 5, MSG_POINTER = 6, MSG_SHAPE = 7, MSG_PING = 9, MSG_BYE = 10, MSG_CLIP = 11, MSG_CLIP_ACK = 12, MSG_FILE_GET = 13, MSG_FILE_PART = 14, MSG_DRAG = 15, MSG_FINGERPRINT = 16 };
+enum { MSG_CONFIG = 1, MSG_FRAME = 2, MSG_ACK = 3, MSG_EVENT = 4, MSG_KEY_REQUEST = 5, MSG_POINTER = 6, MSG_SHAPE = 7, MSG_PING = 9, MSG_BYE = 10, MSG_CLIP = 11, MSG_CLIP_ACK = 12, MSG_FILE_GET = 13, MSG_FILE_PART = 14, MSG_DRAG = 15, MSG_FINGERPRINT = 16, MSG_COVER = 17, MSG_UNLOCK = 18, MSG_SCREEN = 19 };
 enum { BYE_STOPPED = 1, BYE_REPLACED = 2, BYE_REMOVED = 3, BYE_DISCONNECTED = 4, BYE_CAPTURE = 5 };
+// Flags of PING from the host, and of COVER.
+enum { PING_DRAGS = 1, PING_COVERS = 2, PING_COVERED = 4, PING_COVER_FAILED = 8, PING_LOCKED = 16, PING_UNLOCKS = 32, PING_WRONG = 64, PING_UNTYPED = 128, PING_SCREENS = 256, PING_VIRTUAL = 512, PING_VIRTUAL_FAILED = 1024 };
+enum { COVER_OFF = 0, COVER_ON = 1, COVER_LEAVE = 2 };
 enum { IN_MOVE = 1, IN_BUTTON_DOWN = 2, IN_BUTTON_UP = 3, IN_KEY_DOWN = 4, IN_KEY_UP = 5, IN_SCROLL = 6 };
+
+// Virtual screens. Apple does not document these classes, so they are looked up by name: a macOS without them only loses this feature.
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+@protocol RDVirtualDescriptor
+@property (strong) dispatch_queue_t queue;
+@property (strong) NSString *name;
+@property unsigned int maxPixelsWide, maxPixelsHigh, vendorID, productID, serialNum;
+@property CGSize sizeInMillimeters;
+@property (copy) void (^terminationHandler)(id, id);
+@end
+@protocol RDVirtualMode
+- (id)initWithWidth:(unsigned int)w height:(unsigned int)h refreshRate:(double)r;
+@end
+@protocol RDVirtualSettings
+@property (strong) NSArray *modes;
+@property unsigned int hiDPI;
+@end
+@protocol RDVirtualDisplay
+- (id)initWithDescriptor:(id)d;
+- (BOOL)applySettings:(id)s;
+@property (readonly) unsigned int displayID;
+@end
+
+static inline BOOL rd_virtual_can(void) {
+    Class d = NSClassFromString(@"CGVirtualDisplay"), e = NSClassFromString(@"CGVirtualDisplayDescriptor"), s = NSClassFromString(@"CGVirtualDisplaySettings"), m = NSClassFromString(@"CGVirtualDisplayMode");
+    return [d instancesRespondToSelector:@selector(initWithDescriptor:)] && [d instancesRespondToSelector:@selector(applySettings:)] && [d instancesRespondToSelector:@selector(displayID)]
+        && [e instancesRespondToSelector:@selector(setMaxPixelsWide:)] && [e instancesRespondToSelector:@selector(setTerminationHandler:)] && [e instancesRespondToSelector:@selector(setSerialNum:)]
+        && [s instancesRespondToSelector:@selector(setModes:)] && [s instancesRespondToSelector:@selector(setHiDPI:)]
+        && [m instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)];
+}
+/// The screen is there for as long as the object. Its size comes with `rd_virtual_size`.
+static inline id _Nullable rd_virtual_make(NSString *_Nonnull name, unsigned int maxWide, unsigned int maxHigh, void (^_Nonnull ended)(void)) {
+    if (!rd_virtual_can()) return nil;
+    id<RDVirtualDescriptor> d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
+    d.queue = dispatch_get_main_queue();
+    d.name = name;
+    d.maxPixelsWide = maxWide; d.maxPixelsHigh = maxHigh;
+    d.sizeInMillimeters = CGSizeMake(600, 340);
+    d.vendorID = 0x4e42; d.productID = 1; d.serialNum = 1;
+    d.terminationHandler = ^(id a, id b) { ended(); };
+    return [(id<RDVirtualDisplay>)[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:d];
+}
+static inline BOOL rd_virtual_size(id _Nonnull display, unsigned int w, unsigned int h, BOOL retina) {
+    id<RDVirtualSettings> s = [NSClassFromString(@"CGVirtualDisplaySettings") new];
+    s.hiDPI = retina ? 1 : 0;
+    id m = [(id<RDVirtualMode>)[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:w height:h refreshRate:60];
+    if (!m) return NO;
+    s.modes = @[m];
+    return [(id<RDVirtualDisplay>)display applySettings:s];
+}
+static inline CGDirectDisplayID rd_virtual_id(id _Nonnull display) { return [(id<RDVirtualDisplay>)display displayID]; }

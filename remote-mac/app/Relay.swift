@@ -392,7 +392,10 @@ final class Connector {
         let vs = [viewer].compactMap { $0 } + trying.values, p = rtc, b = bridge
         viewer = nil; trying = [:]; rtc = nil; bridge = nil; seat = nil; session = nil; route = nil
         directWhy = nil; relayWhy = nil; asked = false; waited = false; udpAt = nil
-        vs.forEach { $0.close() }; p?.close(); b?.cancel()
+        let left = DispatchGroup()
+        for v in vs { left.enter(); v.close { left.leave() } }
+        // The last message may still be on its way through these.
+        left.notify(queue: .main) { p?.close(); b?.cancel() }
     }
 
     /// Ends, or tries again if there was a session before.

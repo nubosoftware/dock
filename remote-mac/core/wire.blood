@@ -19,7 +19,10 @@ pub const ACK: u32 = 3
 pub const EVENT: u32 = 4
 pub const KEY_REQUEST: u32 = 5
 /// Both ways, every two seconds, so that each side notices when the other is gone.
-/// Flags: bit 0 when this side takes part in dragging files. Older versions send 0.
+/// Flags: bit 0 when this side takes part in dragging files. Older versions send 0. From the host also: bit 1 when it takes
+/// COVER, bit 2 while its screens are black, bit 3 when they could not be made black, bit 4 while it is locked, bit 5 when it
+/// takes UNLOCK, bit 6 when the last password did not unlock it, bit 7 when that password could not be typed, bit 8 when it takes
+/// SCREEN, bit 9 while it has a virtual screen, bit 10 when that could not be made.
 pub const PING: u32 = 9
 /// Both ways: a piece of what was copied, and the answer that asks for more. The header's `id` names the copy.
 /// Flags: bit 0 on the first piece, bit 1 on the last.
@@ -34,6 +37,16 @@ pub const DRAG: u32 = 15
 /// Both ways, once, before the UDP video channel opens. The body is 32 bytes of the sender's own SHA-256 DTLS
 /// fingerprint, then 32 bytes of the peer's as the sender saw it, so that each side can check the TLS peer vouches for the DTLS one.
 pub const FINGERPRINT: u32 = 16
+/// Viewer to host, only if the host's PING said that it takes this. Flags: 0 shows the screens again, 1 makes them black and
+/// blocks the keyboard and mouse there, 2 shows them again but locks that Mac first, because the viewer leaves.
+pub const COVER: u32 = 17
+/// Viewer to host, only if the host's PING said that it takes this: the password of the user there, as UTF-8. The host types it
+/// only into its lock screen.
+pub const UNLOCK: u32 = 18
+pub const MAX_PASSWORD: u32 = 1024
+/// Viewer to host, only if the host's PING said that it takes this: a virtual screen of this size. The header's `id` is the width
+/// in points in the upper 16 bits and the height in the lower ones, or 0 for none. Flags: bit 0 for two pixels per point.
+pub const SCREEN: u32 = 19
 /// Host to viewer, before the host ends a session on purpose. The body is one of the reasons below.
 pub const BYE: u32 = 10
 
@@ -76,7 +89,8 @@ priv fn length_ok(kind: u32, from_viewer: bool, len: u32) -> bool {
     if kind == CLIP { return len > 0 && len <= CLIP_PIECE }
     if from_viewer {
         return (kind == ACK && len == 0) || (kind == EVENT && len == 32) || (kind == KEY_REQUEST && len == 0)
-            || (kind == DRAG && len == 0)
+            || (kind == DRAG && len == 0) || (kind == COVER && len == 0) || (kind == SCREEN && len == 0)
+            || (kind == UNLOCK && len > 0 && len <= MAX_PASSWORD)
     }
     (kind == CONFIG && len > 0 && len <= 4096) || (kind == FRAME && len > 0 && len <= MAX_FRAME)
         || (kind == BYE && len == 4) || (kind == POINTER && len == 12) || (kind == SHAPE && len > 20 && len <= 20 + MAX_SHAPE * MAX_SHAPE * 4)

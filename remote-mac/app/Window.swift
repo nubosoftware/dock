@@ -19,6 +19,7 @@ struct MainView: View {
                 Button { m.advanced = true } label: { Label("Advanced", systemImage: "gearshape") }
             }
             if !m.needs.isEmpty { permissions }
+            if m.shortcutsNeed { shortcuts }
             ForEach(m.rows.filter(\.asksMe)) { question($0) }
             if m.signedOut { signIn }
             if !m.rows.isEmpty {
@@ -65,6 +66,13 @@ struct MainView: View {
             if m.needs.contains(.screen) && m.askedForScreen {
                 HStack { Text("Turned it on? It works after opening the app again.").font(.callout).foregroundStyle(.secondary); Spacer(); Button("Reopen") { m.reopen() } }
             }
+        }
+    }
+
+    private var shortcuts: some View {
+        box {
+            Text("To send Command-Tab and other shortcuts of macOS to the other Mac, allow Accessibility on this one.").fixedSize(horizontal: false, vertical: true)
+            HStack { Spacer(); Button("Don't Send Them") { m.sendShortcuts = false }; Button("Allow…") { m.allowInSettings(.control) } }
         }
     }
 
@@ -124,10 +132,26 @@ struct AdvancedView: View {
                         Text("Also keeps this Mac awake while other Macs may control it and it has power.").font(.callout).foregroundStyle(.secondary)
                     }
                     if !m.unattendedStatus.isEmpty { Text(m.unattendedStatus).foregroundStyle(.red) }
+                    Toggle(isOn: $m.sendShortcuts) {
+                        Text("Send all shortcuts to the other Mac")
+                        Text("Also Command-Tab and others of macOS, while its window is in front. \(KeyGrab.wayOut) gives them back to this Mac.").font(.callout).foregroundStyle(.secondary)
+                    }
                     Toggle(isOn: $m.alwaysRelay) {
                         Text("Always use relay")
                         Text("Slower. For networks where direct connections cause trouble.").font(.callout).foregroundStyle(.secondary)
                     }
+                }
+                if !m.controlled.isEmpty {
+                    Section {
+                        ForEach(m.controlled) { r in
+                            Toggle(isOn: Binding(get: { m.startsBlack.contains(r.id) }, set: { if $0 { m.startsBlack.insert(r.id) } else { m.startsBlack.remove(r.id) } })) { Text(verbatim: r.name) }
+                        }
+                    } header: { Text("Start with a black screen") } footer: { Text("The screens of these Macs turn black as soon as you connect, before they are unlocked.").font(.callout).foregroundStyle(.secondary) }
+                }
+                if !m.savedPasswords.isEmpty {
+                    Section {
+                        ForEach(m.rows.filter { m.savedPasswords.contains($0.id) }) { r in LabeledContent { Button("Forget") { m.forgetPassword(r.id) } } label: { Text(verbatim: r.name) } }
+                    } header: { Text("Saved passwords") } footer: { Text("Used to unlock these Macs when you connect. They are in this Mac's keychain.").font(.callout).foregroundStyle(.secondary) }
                 }
                 Section("Account") {
                     if m.signedOut { TextField("Server", text: $m.server, prompt: Text(verbatim: "https://remote.example.com")) } else {
@@ -147,6 +171,7 @@ struct AdvancedView: View {
             HStack { Spacer(); Button("Done") { m.advanced = false }.keyboardShortcut(.defaultAction) }.padding()
         }
         .frame(width: 480, height: 480)
+        .onAppear { m.findPasswords() }
         .alert("Remove \(m.removing?.name ?? "") from your account?", isPresented: Binding(get: { m.removing != nil }, set: { if !$0 { m.removing = nil } }), presenting: m.removing) { r in
             Button("Remove", role: .destructive) { m.remove(r) }
             Button("Cancel", role: .cancel) {}
