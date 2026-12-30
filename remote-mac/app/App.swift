@@ -69,6 +69,7 @@ final class Model: ObservableObject {
     @Published var unattendedStatus = ""
     @Published var connectedViewer: String?
     private let awake = Awake()
+    let updates = Updates()
     private var window: NSWindow?
     private var closer: WindowCloser?, route = "", coverButton: TitleButton?, unlockButton: TitleButton?, fitButton: TitleButton?
     /// The other Mac's screen should fit the window, also after connecting again. `fitted` is the last size sent.
@@ -94,6 +95,11 @@ final class Model: ObservableObject {
 
     func open() {
         if trust != nil { return }
+        // First, so that a version that cannot open its key can still be replaced.
+        updates.busy = { [weak self] in self.map { $0.connector != nil || $0.connectedViewer != nil || $0.accountState == .signingIn || $0.host?.isIdle == false } ?? false }
+        updates.close = { [weak self] in self?.connector == nil && self?.host?.closeIfIdle() != false }
+        updates.reopen = { [weak self] in if self?.host != nil { self?.stopSharing(); self?.share() } }
+        updates.onChange = { [weak self] in self?.objectWillChange.send() }
         do { use(try Trust(vault: KeychainVault())) } catch { return fail(error.localizedDescription) }
         browse(serviceType) { [weak self] in self?.nearby = $0 }
         if UserDefaults.standard.bool(forKey: "signedIn"), let a = makeAccount() { a.connect() }
@@ -311,6 +317,7 @@ final class Model: ObservableObject {
         h.onViewer = { [weak self] name in
             DispatchQueue.main.async {
                 self?.connectedViewer = name
+                self?.updates.touch()
                 self?.awake.session(name != nil)
             }
         }
@@ -329,6 +336,9 @@ final class Model: ObservableObject {
 
     func disconnectViewer() { host?.disconnect() }
 
+    /// An open sheet would keep the app from quitting.
+    func closeSheets() { advanced = false; removing = nil; signingOut = false }
+
     private func stopSharing() {
         guard host != nil else { return }
         awake.stayAwake(false)
@@ -343,6 +353,8 @@ final class Model: ObservableObject {
 
     func connect(_ r: Access.Row) { connect(trust?.hosts.first { $0.key == r.key } ?? Device(key: r.key, name: r.name)) }
     private func connect(_ d: Device) {
+        if updates.installing { return fail("Nubo Dock is being updated. Try again in a minute.") }
+        updates.touch()
         connector?.onEnd = { _ in }; connector?.cancel(); connector = nil
         grab = nil; fits = startsFitted.contains(d.id); blackClicked = false
         closeWindow()
@@ -381,6 +393,7 @@ final class Model: ObservableObject {
         c.onEnd = { [weak self, weak c] why in
             guard let self, let c, self.connector === c else { return }
             self.connecting = false
+            self.updates.touch()
             self.fail(why)
             if c.notAllowed { self.access?.wasRefused(d.id) }
             self.connector = nil; self.viewing = nil; self.grab = nil
@@ -552,9 +565,14 @@ final class WindowCloser: NSObject, NSWindowDelegate {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = Model()
     private var window: NSWindow?, status: StatusItem?
+    #if UPDATES
+    private var updater: Updater?
+    #endif
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        let atLogin = LoginItem.launchedNow
+        if readOnlyPlace(Bundle.main.bundleURL) && !openHere() { return NSApp.terminate(nil) }
+        let atLogin = LoginItem.launchedNow || UserDefaults.standard.bool(forKey: "startHidden")
+        UserDefaults.standard.removeObject(forKey: "startHidden")
         let menu = NSMenu(), app = NSMenuItem(), edit = NSMenuItem(), win = NSMenuItem()
         app.submenu = NSMenu()
         app.submenu?.addItem(withTitle: "Quit Nubo Dock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -580,8 +598,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in DispatchQueue.main.async { self?.hideFromDock() } }
         model.onAsk = { [weak self] in self?.window?.orderFrontRegardless(); NSApp.requestUserAttention(.informationalRequest) }
         model.open()
+        #if UPDATES
+        // After an update the app comes back as it was. Nobody may be there to close a window.
+        model.updates.onInstall = { [weak self] in
+            self?.model.closeSheets()
+            if self?.window?.isVisible != true { UserDefaults.standard.set(true, forKey: "startHidden") }
+        }
+        updater = Updater(model.updates)
+        let check = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        check.target = self
+        app.submenu?.insertItem(check, at: 0)
+        app.submenu?.insertItem(.separator(), at: 1)
+        #endif
         // At login it stays in the background, unless something needs the user.
         if atLogin && model.sharing { NSApp.setActivationPolicy(.accessory) } else { show() }
+    }
+
+    @objc private func checkForUpdates() { model.updates.isWaiting ? show() : model.updates.check() }
+
+    /// From the disk image it would work only until that is ejected.
+    private func openHere() -> Bool {
+        let a = NSAlert()
+        a.messageText = "Move Nubo Dock to your Applications folder first"
+        a.informativeText = "Drag it there in Finder and open it from there. Here it cannot be updated or open at login."
+        a.addButton(withTitle: "Quit"); a.addButton(withTitle: "Open Anyway")
+        NSApp.activate()
+        return a.runModal() == .alertSecondButtonReturn
     }
 
     private func show() {

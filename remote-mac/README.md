@@ -24,6 +24,7 @@ Needs CMake (`brew install cmake`) and the git submodules: `git submodule update
     SERVER=https://remote.example.com ./build.sh  # the same, and nobody has to type the server
     (cd core && ~/.blood/bin/blood test)
     ./test.sh                                   # after a build; about a minute
+    ./test-update.sh                            # real updates of a test app, from a feed on this Mac
 
 The account and relay tests, and a part of the access tests, start the backend's dev server from `../backend`, or from `BACKEND`.
 
@@ -60,6 +61,7 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Copy and paste goes both ways as text, RTF, HTML and PNG, only in a session with control. The viewer sends only while its remote window has the focus. The host never sends what was copied before the session, and marks from password managers (nspasteboard.org) are respected. What arrives is kept from Universal Clipboard.
 - Copied files and folders (`Files.swift`): only a list is sent and promised on the other clipboard. Up to 25 MB then come at once, larger ones when somebody pastes, and that program waits for them. The receiver asks for each piece and slows down when answers begin to wait, so that the picture stays smooth. Paths are checked in the core, links are made last, and only listed files are given out. Received files are marked as downloaded, as with AirDrop.
 - Dragging files (`Drag.swift`) uses the same lists, pieces and checks, and leaves both clipboards alone. Files dropped on the remote window are fetched first, and then the host drops them at that place with its own pointer, so that every program there takes them as usual. They must be there before, because some programs read them as soon as a drag comes over them. The viewer's input waits meanwhile, for about a second. When the viewer drags files on the host, it gets their list. If they leave its window, the host lets go over a panel that takes nothing, and the drag goes on at the viewer's Mac as file promises. The ping's flag says that a version can do this, so older ones still connect.
+- Updates (`Updates.swift`, `Updater.swift`) use [Sparkle](https://sparkle-project.org). The feed and the disk image are files of the newest GitHub release, both signed with a key that is not the Apple certificate. `Updates.swift` decides when: with the switch on, after 10 minutes without a session; after a click, once no session is open. A session is also one that is being connected again, or black or virtual screens that wait for a viewer. The host closes its listener in the same step as the last check, so nobody connects in between, and shares again if the app has not quit after two minutes. Sparkle swaps the app in one step. If that fails after the app has quit, Sparkle leaves it closed, so a small shell script opens the app if it is not running a minute later. The app then starts in the menu bar if its window was closed before.
 - One viewer at a time. A new one that is allowed takes over.
 
 ## Limits
@@ -67,11 +69,16 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 - Prototype: no outside security review. The keys and trusted Macs are one item in the login keychain. Other programs of the same user cannot read it but can overwrite it, and so replace this Mac's key and trusted list. Closing that gap needs an Apple Developer ID.
 - Main display only. No sound. Turning a virtual screen on or off can move windows on that Mac. Copy and paste leaves out text and pictures over 8 MB, and more than 20,000 files at once. Files lose Finder tags and other extended attributes. Files cannot be dragged out of a full-screen remote window, and on the viewer's Mac only into programs that take file promises, such as Finder and Mail. If a drop on the host fails, only the host's window says so.
 - With a black screen, keys typed at that Mac still arrive while a password field has the focus there, because macOS then shows them to no other program. If the app crashes, the screens come back without locking. Locking uses a function that Apple does not document.
-- After a restart nothing is reachable until somebody logs in there, and with FileVault also unlocks the disk. The locked screen of somebody who is logged in works, the login window does not. If the app crashes, it starts again only at the next login.
+- After a restart nothing is reachable until somebody logs in there, and with FileVault also unlocks the disk. The locked screen of somebody who is logged in works, the login window does not. If the app crashes, it starts again only at the next login. That includes a new version that crashes when it starts: nothing brings the old one back.
 - Network.framework has no public option to be the TLS server on an outgoing connection, which is why the relay needs the local bridge.
 - `build.sh` signs with Nubo's "Developer ID Application" certificate from the login keychain (or `SIGN_CERT`), so that permissions outlast a new build. Without it, macOS asks again after each build. A plain build is not notarized, so macOS blocks it on another Mac ("Apple could not verify…"). To notarize, save credentials once, then build with `NOTARY_PROFILE`:
 
       xcrun notarytool store-credentials nubo-notary --apple-id YOU@nubosoftware.com --team-id 5YDLEJ7LB4
-      NOTARY_PROFILE=nubo-notary SERVER=https://remote.example.com ./build.sh   # also makes build/Nubo Dock.zip
+      NOTARY_PROFILE=nubo-notary SERVER=https://remote.example.com ./build.sh   # also makes build/Nubo-Dock.dmg
 
   The password it asks for is an app-specific password from account.apple.com (Sign-In and Security). An App Store Connect API key works too (`--key`, `--key-id`, `--issuer`).
+- A build updates itself only if it was made with a feed and the public key for it. Any other build has no updater in it. For your own releases, use your own certificate, key and feed:
+
+      build/sparkle-2.11.2/bin/generate_keys --account my-dock      # once, after a build with UPDATE_FEED; prints the public key
+      UPDATE_FEED=https://example.com/appcast.xml UPDATE_KEY=<public key> NOTARY_PROFILE=… ./build.sh
+      SPARKLE_ACCOUNT=my-dock ./appcast.sh https://example.com/1.2/Nubo-Dock.dmg https://example.com/1.2   # makes build/appcast.xml

@@ -97,6 +97,8 @@ struct Saved: Codable {
     var hosts: [Device] = []
 }
 
+let appID = Bundle.main.bundleIdentifier ?? "com.nubosoftware.dock"
+
 protocol Vault { func load() throws -> Data?; func save(_ d: Data) throws }
 
 /// One item in the login keychain. macOS lets only this app read it, also after an update signed with the same certificate.
@@ -105,7 +107,9 @@ protocol Vault { func load() throws -> Data?; func save(_ d: Data) throws }
 /// key, so every other Mac refuses it, but the program could then list a viewer of its own. Preventing this needs
 /// the data protection keychain, which needs an Apple Developer ID.
 struct KeychainVault: Vault {
-    private let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "com.nubosoftware.dock", kSecAttrAccount: "device"]
+    /// Another bundle identifier is another app, such as a test build, and must not open this one's key.
+    static func service(for app: String) -> String { app }
+    private let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service(for: appID), kSecAttrAccount: "device"]
     private func text(_ r: OSStatus) -> String { SecCopyErrorMessageString(r, nil) as String? ?? "error \(r)" }
     func load() throws -> Data? {
         var out: CFTypeRef?

@@ -66,7 +66,8 @@ final class Unlocker: ScreenOpener {
 
 /// Passwords of other Macs in the login keychain, by device ID. macOS lets only this app read them.
 struct PasswordVault {
-    var service = "com.nubosoftware.dock.unlock"
+    static func service(for app: String) -> String { app + ".unlock" }
+    var service = service(for: appID)
     private func item(_ id: String) -> [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: id] }
 
     func load(_ id: String) -> String? {

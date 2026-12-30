@@ -81,9 +81,11 @@ final class StatusItem: NSObject, NSMenuDelegate {
         if model.connectedViewer != nil { add("Disconnect", #selector(disconnect)) }
         menu.addItem(.separator())
         add("Open Nubo Dock", #selector(open))
+        if model.updates.present { add("Check for Updates…", #selector(checkForUpdates)) }
         add("Quit", #selector(quit))
     }
     @objc private func disconnect() { model.disconnectViewer() }
     @objc private func open() { show() }
+    @objc private func checkForUpdates() { model.updates.isWaiting ? show() : model.updates.check() }
     @objc private func quit() { NSApp.terminate(nil) }
 }
