@@ -27,6 +27,7 @@ struct MainView: View {
             } else if !m.signedOut && m.accountState == .online {
                 box { Text("No other Macs yet. Open Nubo Dock on your other Mac and sign in with the same account.").foregroundStyle(.secondary) }
             }
+            if let n = m.updates.note { HStack { Text(n.text).fixedSize(horizontal: false, vertical: true); Spacer(); if let b = n.button { Button(b) { m.updates.press() } } } }
             if let p = m.fileProgress { HStack { Text(p).monospacedDigit(); Spacer(); Button("Stop") { m.stopFiles() } } }
             ForEach(m.notes, id: \.self) { Text($0).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             if !m.viewStatus.isEmpty { Text(m.viewStatus).font(.callout).foregroundStyle(m.viewFailed ? Color.red : Color.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -136,6 +137,12 @@ struct AdvancedView: View {
                         Text("Also keeps this Mac awake while other Macs may control it and it has power.").font(.callout).foregroundStyle(.secondary)
                     }
                     if !m.unattendedStatus.isEmpty { Text(m.unattendedStatus).foregroundStyle(.red) }
+                    if m.updates.present {
+                        Toggle(isOn: Binding(get: { m.updates.automatic }, set: { m.updates.automatic = $0 })) {
+                            Text("Install updates automatically")
+                            Text(updateText).font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
                     Toggle(isOn: $m.sendShortcuts) {
                         Text("Send all shortcuts to the other Mac")
                         Text("Also Command-Tab and others of macOS, while its window is in front. \(KeyGrab.wayOut) gives them back to this Mac.").font(.callout).foregroundStyle(.secondary)
@@ -184,6 +191,11 @@ struct AdvancedView: View {
             Button("Remove", role: .destructive) { m.remove(r) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in Text("Use this for a Mac that was lost or sold. All your Macs stop trusting it. If you sign in there again, it starts as a new Mac.") }
+    }
+    private var updateText: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        return "This is version \(version). " + (Updates.needsPassword ? "On this Mac an update needs an administrator's password, so it cannot install by itself."
+            : "Nubo Dock restarts for this, but never during a connection. Turn it on for a Mac that nobody sits at.")
     }
     private func key(_ s: String) -> some View { Text(s).font(.system(.callout, design: .monospaced)).textSelection(.enabled) }
 }

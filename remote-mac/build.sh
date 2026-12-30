@@ -3,7 +3,8 @@
 set -eu
 cd "$(dirname "$0")"
 BLOOD=${BLOOD:-$HOME/.blood/bin/blood}
-APP="build/Nubo Dock.app"
+OUT=${OUT:-build}
+APP="$OUT/Nubo Dock.app"
 # A new bundle, so that a running copy is not changed underneath.
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -27,8 +28,20 @@ if [ "$(cat "$STAMP" 2>/dev/null)" != "$DEPS_KEY" ]; then
     || { tail -30 "$D/ldc.log"; echo "error: building libdatachannel failed, see $D/ldc.log"; exit 1; }
   printf '%s\n' "$DEPS_KEY" > "$STAMP"
 fi
+# Updates are only for a build that names a feed and the public key for it. Any other build has no updater at all, so that an
+# app somebody made from source never replaces itself with another one.
+UPD=
+if [ -n "${UPDATE_FEED:-}" ]; then
+  : "${UPDATE_KEY:?set it to the public key that belongs to UPDATE_FEED}"
+  . ./sparkle.sh
+  mkdir -p "$APP/Contents/Frameworks"
+  ditto "$SPARKLE/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+  # Only for building, and services that only a sandboxed app needs.
+  (cd "$APP/Contents/Frameworks/Sparkle.framework" && rm -rf Headers PrivateHeaders Modules XPCServices Versions/B/Headers Versions/B/PrivateHeaders Versions/B/Modules Versions/B/XPCServices)
+  UPD="-D UPDATES -F $SPARKLE -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks"
+fi
 # -u pulls libdatachannel in even while no Swift code calls it, so that a broken link shows up here.
-swiftc -O -swift-version 5 -target arm64-apple-macos15.0 -import-objc-header app/Bridge.h app/*.swift build/librd_core.a $DEPLIBS -Xlinker -u -Xlinker _rtcCreatePeerConnection -o "$APP/Contents/MacOS/NuboDock"
+swiftc -O -swift-version 5 -target arm64-apple-macos15.0 -import-objc-header app/Bridge.h app/*.swift build/librd_core.a $DEPLIBS -Xlinker -u -Xlinker _rtcCreatePeerConnection $UPD -o "$APP/Contents/MacOS/NuboDock"
 cat > "$APP/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -55,6 +68,19 @@ cat > "$APP/Contents/Info.plist" <<'P'
 P
 # The server that the app signs in to, so that nobody has to type it: SERVER=https://remote.example.com ./build.sh
 [ -z "${SERVER:-}" ] || plutil -insert NuboDockServer -string "$SERVER" "$APP/Contents/Info.plist"
+# For test builds. Settings, the keychain item and permissions belong to the identifier.
+[ -z "${BUNDLE_ID:-}" ] || plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$APP/Contents/Info.plist"
+if [ -n "$UPD" ]; then
+  P="$APP/Contents/Info.plist"
+  plutil -insert SUFeedURL -string "$UPDATE_FEED" "$P"
+  plutil -insert SUPublicEDKey -string "$UPDATE_KEY" "$P"
+  # Looks once a day without asking first. Installing by itself is a switch in the app, and off.
+  plutil -insert SUEnableAutomaticChecks -bool YES "$P"
+  plutil -insert SUAutomaticallyUpdate -bool NO "$P"
+  # The feed is signed too, and must be for this app. A download is checked before it is opened.
+  for k in SURequireSignedFeed SURequireFeedBundleIdentifier SUVerifyUpdateBeforeExtraction; do plutil -insert $k -bool YES "$P"; done
+  plutil -insert SUAllowsPackageUpdates -bool NO "$P"
+fi
 # macOS ties Screen Recording and Accessibility permission to the signature. With the same certificate each
 # time they outlast a new build. Without it the app is signed for this build only, and they must be given again.
 CERT=${SIGN_CERT:-Developer ID Application: NUBO SOFTWARE LTD (5YDLEJ7LB4)}
@@ -63,17 +89,20 @@ ID=$(security find-identity -p codesigning | awk -v n="\"$CERT\"" 'index($0, n) 
 # The hardened runtime keeps other programs from loading code into the app and using its permissions.
 # Notarizing needs Apple's secure timestamp; plain builds skip it so they work offline.
 if [ -n "${NOTARY_PROFILE:-}" ]; then TS=--timestamp; else TS=--timestamp=none; fi
+# From the inside out: the app's signature covers the ones before.
+if [ -n "$UPD" ]; then
+  F="$APP/Contents/Frameworks/Sparkle.framework"
+  for f in "$F/Versions/B/Autoupdate" "$F/Versions/B/Updater.app" "$F"; do codesign --force $TS --options runtime --sign "${ID:--}" "$f"; done
+fi
 codesign --force $TS --options runtime --sign "${ID:--}" "$APP"
 echo "built $APP"
 # Notarize, so that other Macs open the app without being blocked. NOTARY_PROFILE names credentials saved once with
 # `xcrun notarytool store-credentials` (see README). Takes a few minutes.
 if [ -n "${NOTARY_PROFILE:-}" ]; then
   [ -n "$ID" ] || { echo "error: notarizing needs the Developer ID certificate \"$CERT\""; exit 1; }
-  ditto -c -k --keepParent "$APP" "build/NuboDock-notarize.zip"
-  xcrun notarytool submit "build/NuboDock-notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait
-  rm -f "build/NuboDock-notarize.zip"
+  ditto -c -k --keepParent "$APP" "$OUT/NuboDock-notarize.zip"
+  xcrun notarytool submit "$OUT/NuboDock-notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+  rm -f "$OUT/NuboDock-notarize.zip"
   xcrun stapler staple "$APP"
-  # A zip of the stapled app, to copy to other Macs.
-  ditto -c -k --keepParent "$APP" "build/Nubo Dock.zip"
-  echo "notarized $APP; to copy to another Mac: build/Nubo Dock.zip"
+  ./dmg.sh
 fi

@@ -70,12 +70,25 @@ A hacked server could still show a false Mac under a name you know, and hope tha
 
 You need two Macs with Apple silicon and macOS 15 or newer.
 
-1. Download `Nubo-Dock.zip` from the [latest release](https://github.com/nubosoftware/dock/releases/latest) on both Macs, open it, and move **Nubo Dock** to your Applications folder. The app is signed and notarized by Nubo.
+1. Download `Nubo-Dock.dmg` from the [latest release](https://github.com/nubosoftware/dock/releases/latest) on both Macs, open it, and drag **Nubo Dock** to **Applications**. Open it from there. The app is signed and notarized by Nubo.
 2. Open it on both Macs and sign in with the same Google or Microsoft account.
 3. On the Mac you want to control, allow **Screen & System Audio Recording** and **Accessibility** when it asks, and turn on **Can control this Mac** next to the other Mac.
 4. On the other Mac, click **Connect**. It needs **Accessibility** too, if you want shortcuts such as Command-Tab to go to the remote Mac.
 
-There are no automatic updates yet. To hear about new versions, choose **Watch > Custom > Releases** on this page.
+## Updates
+
+Nubo Dock looks for a new version once a day and tells you in its window. It installs one when you click, or by itself if you turn on **Install updates automatically** under **Advanced**. Turn that on for a Mac that nobody sits at.
+
+- **It does not interrupt you.** The app restarts to update, but only when no Mac is connected in either direction. By itself it waits until that has been so for 10 minutes. Your sign-in, switches and permissions stay.
+- **If something goes wrong with the download,** or it is not signed by Nubo, the version you have keeps running.
+- **Somebody has to be logged in** on that Mac, as for everything else in Nubo Dock.
+- **New versions arrive over about a week,** not on all Macs at once, so that we can stop a bad one. **Check for Updates…** in the menu gets it right away.
+
+**What it reveals.** The app asks GitHub, not our server. GitHub sees your IP address, the time, and the versions of Nubo Dock and of [Sparkle](https://sparkle-project.org), which does the updating. Nothing else about you or your Mac is sent. Nubo sees only how often a file was downloaded. To stop the daily check, run `defaults write com.nubosoftware.dock SUEnableAutomaticChecks -bool NO`.
+
+**What you trust.** With automatic updates on, you trust Nubo to choose what runs on that Mac later, too. An app you build yourself never updates itself.
+
+**From 0.1.1 or older,** update by hand once: quit Nubo Dock, download the disk image, and replace the app in Applications.
 
 ## The community server
 
@@ -114,7 +127,7 @@ Then build:
     cd dock/remote-mac
     SERVER=https://remote.example.com ./build.sh
 
-This makes `build/Nubo Dock.app`, which already knows your server. Without `SERVER`, the app asks for one. The first build takes a few minutes, because it also builds the network libraries. A plain build is not notarized, so macOS blocks it on other Macs. [The app's README](remote-mac/README.md#limits) explains signing and notarizing.
+This makes `build/Nubo Dock.app`, which already knows your server. Without `SERVER`, the app asks for one. The first build takes a few minutes, because it also builds the network libraries. It has no updates: to get a new version, pull and build again. A plain build is not notarized, so macOS blocks it on other Macs. [The app's README](remote-mac/README.md#limits) explains signing and notarizing.
 
 ## Limits
 

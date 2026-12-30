@@ -26,6 +26,7 @@ The app needs a Mac with Apple silicon, Xcode's command line tools, CMake and Bl
     (cd remote-mac/core && ~/.blood/bin/blood test)
 
 - Run `npm ci` in `backend/` before `./test.sh`, because the sign-in and relay tests start the backend.
+- `./test-update.sh` in `remote-mac/` does real updates of a test app. Run it after changing updates or `build.sh`. It needs the signing certificate.
 - `./test.sh access` runs one group. The groups are listed at the top of `test.sh`.
 - `npm run dev` in `backend/` starts the service and a relay with fake sign-in.
 

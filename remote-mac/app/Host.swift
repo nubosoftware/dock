@@ -344,6 +344,18 @@ final class Host {
         }
     }
 
+    /// Nobody is connected, and nobody may come back to black screens or a virtual one.
+    private var idle: Bool { peer == nil && !covered && !extraOn && !extraBusy && !unlocking }
+    var isIdle: Bool { queue.sync { idle } }
+    /// Before the app restarts: in one step, so that nobody connects in between.
+    func closeIfIdle() -> Bool {
+        queue.sync {
+            guard idle else { return false }
+            door?.close(); door = nil
+            return true
+        }
+    }
+
     /// 0 while it is not listening.
     var listeningPort: UInt16 { queue.sync { door == nil ? 0 : port } }
     /// A connection from this local port comes through the relay, or through a UDP path, which is `path`.
