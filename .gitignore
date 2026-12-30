@@ -11,3 +11,7 @@ node_modules/
 
 # Design mockups
 .superpowers/
+
+# Private notes, kept outside the repository
+/internal
+/docs/superpowers/

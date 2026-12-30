@@ -2,7 +2,7 @@
 
 Draft 4, 2026-12-29. The control service in `src/` implements sign-in, the control channel, statements and tickets. `src/relay.ts` implements the relay. Draft 4 adds `access.*` and `device.leave` for the simpler app, and deprecates pairing codes and `vouch.*`. App work is listed under [App requests](#app-requests).
 
-Decided by the user: personal use first, unattended access, Google/Microsoft sign-in, hosted by us and self-hosted, strict device trust **and** organization admin trust, many-to-many access between users and devices, TCP first, then direct UDP. The rest is proposed.
+Decided: personal use first, unattended access, Google/Microsoft sign-in, hosted by us and self-hosted, strict device trust **and** organization admin trust, many-to-many access between users and devices, TCP first, then direct UDP. The rest is proposed.
 
 ## Rules that must hold
 
