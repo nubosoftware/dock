@@ -6,7 +6,7 @@ What the apps and the backend agree on is in [PROTOCOL.md](PROTOCOL.md). The mai
 
 ## Run
 
-Needs Node.js 22.18 or later.
+Needs Node.js 26 or later (`.nvmrc` pins it: `nvm use`).
 
     npm ci
     npm run check
@@ -61,6 +61,5 @@ To build the image through a private npm registry: `docker build --secret id=npm
 ## Good to know
 
 - Run one control service only. Presence, sign-ins in progress and rate limits are in memory, and data is in SQLite.
-- `node:sqlite` is still marked experimental in Node 22.
 - `src/policy.ts` decides who an organization lets in. Hosts must apply the same rules themselves.
 - Audit events are kept for 90 days. Nothing shows them yet.

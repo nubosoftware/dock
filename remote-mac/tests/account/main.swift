@@ -45,7 +45,7 @@ ok(a.who == ["google", "alice@example.com"], "learns which account it is: \(a.wh
 for (e, p, w) in [("a@b.com", "google", "Signed in as a@b.com (Google)"), ("a@b.com", "microsoft", "Signed in as a@b.com (Microsoft)"), (nil, "microsoft", "Signed in with Microsoft"), (nil, nil, "Signed in"), ("a@b.com", nil, "Signed in as a@b.com")] as [(String?, String?, String)] { let g = signedInLine(email: e, provider: p); ok(g == w, "says '\(g)'") }
 for x in ["a\u{202e}b@c.com", "a\nb@c.com", "nobody", String(repeating: "x", count: 250) + "@c.com"] { ok(shownEmail(x) == nil, "an email that could mislead is not shown") }
 wait(1) { !lastPage.isEmpty }; ok(lastPage.contains("Go back to Nubo Dock. You can close this tab."), "the browser says to go back")
-b.signIn(); wait(3) { !a.account.devices.isEmpty && !b.account.devices.isEmpty }
+b.signIn(); wait(3) { a.account.devices.first?.online == true && !b.account.devices.isEmpty }
 ok(a.account.devices.map(\.id) == [b.trust.identity.id] && a.account.devices[0].online && b.account.devices.map(\.id) == [a.trust.identity.id], "each sees the other online: \(a.account.devices.map(\.name))")
 ok(a.account.devices.first?.key == b.trust.identity.publicKey && a.trust.viewers.isEmpty && a.trust.hosts.isEmpty, "being on the same account gives no trust")
 b.account.disconnect(); wait(3) { a.account.devices.first?.online == false }; ok(a.account.devices.first?.online == false, "shown as offline after it left")

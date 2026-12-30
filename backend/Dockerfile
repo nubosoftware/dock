@@ -1,5 +1,5 @@
 # One image, two programs: src/main.ts (control service) and src/relay-main.ts (relay).
-FROM node:22-alpine
+FROM node:26-alpine
 WORKDIR /app
 COPY package.json package-lock.json ./
 # The optional secret supplies npm settings for a private registry. It does not end up in the image.
