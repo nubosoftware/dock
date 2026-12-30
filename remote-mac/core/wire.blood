@@ -338,7 +338,7 @@ pub struct FileEntry {
 }
 
 priv const ENTRY: u64 = 32
-/// A petabyte, so that sums cannot overflow.
+/// A petabyte. The sum of a long list can still be too large, so the app checks that.
 priv const MAX_FILE: u64 = 1_125_899_906_842_624
 
 /// Reads the entry at `at`. False at the end and for anything malformed, also a path that could lead out of the folder it is put in.

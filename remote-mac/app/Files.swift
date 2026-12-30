@@ -28,6 +28,8 @@ struct FileList {
             if let parent = item.parent, !folders.contains(parent) { return nil }
             if e.kind == 2 { folders.insert(path) }
             items.append(item)
+            // Within Int64, which the system's functions for sizes take.
+            guard e.size <= UInt64(Int64.max) - total else { return nil }
             total += e.size
             at = UInt64(n)
         }

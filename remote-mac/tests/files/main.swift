@@ -41,6 +41,8 @@ for (what, a, b) in [("before", "a\u{600}", "b"), ("after", "a", "\u{301}b")] {
     ok(FileList(entry(2, a) + entry(1, a + "/" + b, 5))?.tops == [a], "a right list with a character joined to the slash \(what) it")
 }
 ok(FileList(entry(1, "\u{FEFF}a"))?.items[0].path.utf8.elementsEqual("\u{FEFF}a".utf8) == true, "a name is used as it was checked, with a byte order mark")
+func large(_ n: Int) -> Data { (0..<n).reduce(into: Data()) { $0 += entry(1, "f\($1)", 1 << 50) } }
+ok(FileList(large(8191))?.total == 8191 << 50, "the largest sum"); ok(FileList(large(8192)) == nil, "refused: sizes that add up to more"); ok(FileList(large(16_384)) == nil, "refused: sizes that add up to more than 64 bits")
 /// A receiver whose other side is this test.
 func fetch(_ d: Data, _ answer: @escaping (FileFetch, Data) -> Void) -> FileFetch { var f: FileFetch!; f = FileFetch(id: 1, list: FileList(d)!, ask: { b in DispatchQueue.main.async { answer(f, b) } }, onFail: { _ in }); f.start(); wait(3) { f.over }; pause(0.1); return f }
 func reply(_ b: Data, _ status: UInt32 = 0, _ d: Data? = nil, offset: UInt64? = nil) -> Data { var x = Data(); x.put(b.u32(0)); x.put(status); x.put(offset ?? b.u64(8)); return x + (d ?? Data(count: Int(b.u32(4)))) }
