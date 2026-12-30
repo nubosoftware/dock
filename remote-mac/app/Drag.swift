@@ -100,7 +100,7 @@ final class DragOut: NSObject, NSDraggingSource, NSFilePromiseProviderDelegate {
         Self.kept.removeAll { $0.fetch.over }
         Self.kept.append(self)
         let at = v.convert(e.locationInWindow, from: nil)
-        let items = fetch.list.items.filter { !$0.path.contains("/") }.enumerated().map { n, item in
+        let items = fetch.list.items.filter { $0.parent == nil }.enumerated().map { n, item in
             let type = item.kind == 2 ? UTType.folder : UTType(filenameExtension: (item.path as NSString).pathExtension) ?? .data
             let p = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
             p.userInfo = item.path

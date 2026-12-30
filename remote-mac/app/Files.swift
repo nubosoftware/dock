@@ -3,12 +3,17 @@
 import AppKit
 
 struct FileList {
-    struct Item { var kind: UInt32, path: String, link: String, run: Bool, size: UInt64, changed: UInt64 }
+    struct Item {
+        var kind: UInt32, path: String, link: String, run: Bool, size: UInt64, changed: UInt64
+        /// The folder that it is in, or nil. Looks for the byte, as macOS and the core do: Swift can join a slash and the character
+        /// beside it into one that is not equal to "/".
+        var parent: String? { path.utf8.lastIndex(of: UInt8(ascii: "/")).map { String(path[..<$0]) } }
+    }
     static let most = 20_000
     private(set) var items: [Item] = []
     private(set) var total: UInt64 = 0
     /// What the user copied: entries that are in no folder of this list.
-    var tops: [String] { items.map(\.path).filter { !$0.contains("/") } }
+    var tops: [String] { items.filter { $0.parent == nil }.map(\.path) }
     var title: String { let t = tops; return t.count == 1 ? cleanName(t[0]) : "\(t.count) items" }
 
     /// Reads a list from the other Mac. Nil unless all of it is right. The core checks that no path leads out of its folder.
@@ -17,10 +22,14 @@ struct FileList {
         while at < d.count {
             guard items.count < Self.most, d.withUnsafeBytes({ rd_file_entry($0.bindMemory(to: UInt8.self).baseAddress, d.count, at, &e) }) == 1 else { return nil }
             let s = Int(e.start), m = s + Int(e.path_len), n = m + Int(e.link_len), base = d.startIndex
-            guard let path = String(data: d[(base + s)..<(base + m)], encoding: .utf8), let link = String(data: d[(base + m)..<(base + n)], encoding: .utf8), !link.contains("\0"), seen.insert(path).inserted else { return nil }
-            if let cut = path.lastIndex(of: "/"), !folders.contains(String(path[..<cut])) { return nil }
+            // Not `String(data:encoding:)`, which drops a byte order mark, so that the path would not be the one that the core checked.
+            guard let path = String(validating: d[(base + s)..<(base + m)], as: UTF8.self), let link = String(validating: d[(base + m)..<(base + n)], as: UTF8.self), !link.utf8.contains(0), seen.insert(path).inserted else { return nil }
+            let item = Item(kind: e.kind, path: path, link: link, run: e.mode & 1 != 0, size: e.size, changed: e.changed)
+            if let parent = item.parent, !folders.contains(parent) { return nil }
             if e.kind == 2 { folders.insert(path) }
-            items.append(Item(kind: e.kind, path: path, link: link, run: e.mode & 1 != 0, size: e.size, changed: e.changed))
+            items.append(item)
+            // Within Int64, which the system's functions for sizes take.
+            guard e.size <= UInt64(Int64.max) - total else { return nil }
             total += e.size
             at = UInt64(n)
         }
@@ -246,9 +255,21 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
         }
     }
 
+    /// Makes a link, but not through another one, wherever the list says it goes.
+    private func link(_ i: Int) -> Bool {
+        let item = list.items[i], top = open(place.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard top >= 0 else { return false }
+        defer { close(top) }
+        guard let parent = item.parent else { return symlinkat(item.link, top, item.path) == 0 }
+        let folder = openat(top, parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard folder >= 0 else { return false }
+        defer { close(folder) }
+        return symlinkat(item.link, folder, String(decoding: item.path.utf8.dropFirst(parent.utf8.count + 1), as: UTF8.self)) == 0
+    }
+
     private func end() {
         // Links come last, so that nothing is ever written through one.
-        for (i, item) in list.items.enumerated() where item.kind == 3 { guard symlink(item.link, path(i)) == 0 else { return failed() } }
+        for (i, item) in list.items.enumerated() where item.kind == 3 { guard link(i) else { return failed() } }
         // As for files from AirDrop: macOS checks programs among them before they run.
         var v = URLResourceValues()
         v.quarantineProperties = [kLSQuarantineAgentNameKey as String: "Nubo Dock", kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String]
