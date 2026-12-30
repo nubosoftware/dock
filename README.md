@@ -1,13 +1,16 @@
 <p align="center"><img src="branding/icon-256.png" width="128" height="128" alt="Nubo Dock icon: a volcano on a laptop screen"></p>
 <h1 align="center">Nubo Dock</h1>
-<p align="center"><b>Your Macs, within reach 24/7, from anywhere.</b><br>An open source remote desktop for Macs, with a server you run yourself.</p>
+<p align="center"><b>Your Macs, within reach 24/7, from anywhere.</b><br>An open source remote desktop for Macs. Use our community server, or run your own.</p>
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0"></a>
+  <a href="https://github.com/nubosoftware/dock/releases/latest"><img src="https://img.shields.io/badge/download-latest%20release-brightgreen" alt="Download the latest release"></a>
   <img src="https://img.shields.io/badge/macOS-15%2B-black?logo=apple" alt="macOS 15 or newer">
   <img src="https://img.shields.io/badge/Apple%20silicon-required-black" alt="Apple silicon required">
 </p>
 
 Sign in with the same Google or Microsoft account on each Mac, turn on a switch on the Mac you want to reach, and click **Connect** on the other one. There are no codes to type and no ports to open on your Macs.
+
+**[Download Nubo Dock for Mac](https://github.com/nubosoftware/dock/releases/latest)**. It is ready to use with our [community server](#the-community-server), which is currently free for personal use.
 
 > **Prototype.** It works, but it has had no outside security review. See [Limits](#limits).
 
@@ -38,7 +41,7 @@ If you have a Mac mini in a closet, a build machine in the office or a second Ma
 | **Unlock** | Gets past the lock screen of a Mac where somebody is logged in, with a password you type or save. |
 | **Fit to Window** | Gives the other Mac a virtual screen in the size of your window. |
 | **Private by design** | Encrypted end to end with TLS 1.3. The relay cannot read what it passes on. |
-| **Self-hosted** | One small Linux server with Docker Compose. |
+| **Your server or ours** | Start with the community server, or run your own on one small Linux server with Docker Compose. |
 
 ## How it connects
 
@@ -47,7 +50,7 @@ flowchart LR
     A["Your Mac"] -- "1. direct TCP" --> B["Mac mini"]
     A -- "2. direct UDP" --> B
     A -- "3. fallback" --> R["Relay"] --> B
-    S["Your server"] -. "sign-in, who is online" .- A
+    S["Server"] -. "sign-in, who is online" .- A
     S -. "sign-in, who is online" .- B
 ```
 
@@ -65,13 +68,40 @@ A hacked server could still show a false Mac under a name you know, and hope tha
 
 ## Get started
 
-You need two Macs with Apple silicon and macOS 15 or newer, and a server that both can reach.
+You need two Macs with Apple silicon and macOS 15 or newer.
 
-### 1. Run a server
+1. Download `Nubo-Dock.zip` from the [latest release](https://github.com/nubosoftware/dock/releases/latest) on both Macs, open it, and move **Nubo Dock** to your Applications folder. The app is signed and notarized by Nubo.
+2. Open it on both Macs and sign in with the same Google or Microsoft account.
+3. On the Mac you want to control, allow **Screen & System Audio Recording** and **Accessibility** when it asks, and turn on **Can control this Mac** next to the other Mac.
+4. On the other Mac, click **Connect**. It needs **Accessibility** too, if you want shortcuts such as Command-Tab to go to the remote Mac.
+
+There are no automatic updates yet. To hear about new versions, choose **Watch > Custom > Releases** on this page.
+
+## The community server
+
+The app from our releases signs in to `https://dock.nubo.co:9743`. Nubo runs this server so that you can try Nubo Dock without setting up anything.
+
+**It is currently free for personal use, and it comes with no guarantee.** It may be slow or down. We may change it, limit it or close it at any time, also without notice. If you depend on Nubo Dock, or use it for work, please [run your own server](#run-your-own-server). It is the same software.
+
+**Limits.** Each account can have 2 connections through the relay at the same time, and 10 GB of relay traffic a day, which is about 5 hours at 4 Mbit/s. Direct connections have no limit, because they do not pass through the server. We may change these numbers.
+
+**What it can see.** It cannot see your screen, keyboard, files or passwords, and it cannot let anybody control your Mac. It keeps:
+
+- the ID that Google or Microsoft gives your account. Your email address is used to sign you in and shown in the app, but it is not stored.
+- your Macs: name, public key, when each was last online, and which one may control which
+- a log of sign-ins and connections, for 90 days
+
+While your Macs are online, it also passes their network addresses between them, so that they can connect directly. If you remove a Mac from your account, the server stops accepting it but keeps its record. There is no button to delete an account yet.
+
+**If it does not connect,** your network may block TCP ports 9743 and 9744, which the community server uses.
+
+## Run your own server
 
 [DEPLOY.md](backend/DEPLOY.md) sets up sign-in, a relay and HTTPS on one small Linux server with Docker Compose. You also need a Google or Microsoft sign-in client, which it explains.
 
-### 2. Build the app
+The downloaded app works with your server too. Before you sign in, open **Advanced** and change **Server** to your address. If you are already signed in, sign out first.
+
+## Build the app yourself
 
 You need Xcode's command line tools, CMake (`brew install cmake`) and version 0.0.25 of the [Blood](https://github.com/anomalyco/blood) compiler. Blood changes quickly, so ask for that version:
 
@@ -84,13 +114,7 @@ Then build:
     cd dock/remote-mac
     SERVER=https://remote.example.com ./build.sh
 
-This makes `build/Nubo Dock.app`, which already knows your server. The first build takes a few minutes, because it also builds the network libraries. A plain build is not notarized, so macOS blocks it on other Macs. [The app's README](remote-mac/README.md#limits) explains signing and notarizing.
-
-### 3. Connect
-
-1. Open Nubo Dock on both Macs and sign in with the same account.
-2. On the Mac you want to control, allow **Screen & System Audio Recording** and **Accessibility** when it asks, and turn on **Can control this Mac** next to the other Mac.
-3. On the other Mac, click **Connect**. It needs **Accessibility** too, if you want shortcuts such as Command-Tab to go to the remote Mac.
+This makes `build/Nubo Dock.app`, which already knows your server. Without `SERVER`, the app asks for one. The first build takes a few minutes, because it also builds the network libraries. A plain build is not notarized, so macOS blocks it on other Macs. [The app's README](remote-mac/README.md#limits) explains signing and notarizing.
 
 ## Limits
 

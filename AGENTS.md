@@ -45,6 +45,6 @@ The app needs a Mac with Apple silicon, Xcode's command line tools, CMake and Bl
 
 ## Keep out of the repository
 
-This repository is public. Don't commit secrets, real server names, IP addresses, personal email addresses or paths from your computer. Use `remote.example.com` and `you@example.com` in examples.
+This repository is public. Don't commit secrets, real server names, IP addresses, personal email addresses or paths from your computer. The one exception is the community server, `dock.nubo.co`, where the text is about that server. Use `remote.example.com` and `you@example.com` in examples.
 
 Some computers have an ignored `internal/` folder with private notes. Read it if it is there, write plans, specs and test results there and not in `docs/`, and never copy from it into tracked files.

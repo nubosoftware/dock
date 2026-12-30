@@ -33,7 +33,14 @@ On the server, create `remote-backend/.env`:
     GOOGLE_CLIENT_SECRET=...
     ALLOWED_USERS=you@example.com
 
-`ALLOWED_USERS` lists who may create an account, separated by commas. Do not set `SIGNUP=open` on a public server yet: the relay has no traffic limit per user. Compose sets `PUBLIC_URL`, `RELAYS` and the ports itself.
+`ALLOWED_USERS` lists who may create an account, separated by commas. To let everybody with a Google or Microsoft account in, set `SIGNUP=open` instead, and limit the relay, because its traffic costs you money:
+
+    SIGNUP=open
+    RELAY_ACCOUNT_SESSIONS=2       # relayed connections at the same time, for each account
+    RELAY_ACCOUNT_GB_PER_DAY=10    # relay traffic, for each account
+    RELAY_MAX_SESSIONS=100         # relayed connections in all
+
+One person can have more than one account, so watch the server's total traffic too. Compose sets `PUBLIC_URL`, `RELAYS` and the ports itself.
 
 `STUN` is a list of STUN servers, `host:port` separated by commas, that the backend gives to the apps. Without it there is no direct UDP path. `compose.yaml` does not start a STUN server. To run one on the same server, create `remote-backend/compose.override.yaml`, which Compose reads by itself:
 
@@ -80,6 +87,10 @@ To test the relay, put the Macs on different networks, for example one on a phon
        docker compose up -d --build
 
 This ends running connections. **Update the server before the apps.** A newer app says so if the server is too old for asking and showing access.
+
+## Change the address
+
+Apps sign in with the server's exact address, so a new `DOMAIN` alone would disconnect them. Keep the old address too: add `OTHER_URLS=https://old.example.com` to `.env`, keep a certificate for it, and keep its redirect address at Google or Microsoft.
 
 ## Back up
 

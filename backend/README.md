@@ -18,10 +18,11 @@ Needs Node.js 26 or later (`.nvmrc` pins it: `nvm use`).
 | Variable | Meaning |
 |---|---|
 | `PUBLIC_URL` | Address people and apps use. HTTPS, except on localhost |
+| `OTHER_URLS` | More addresses that it answers under, separated by commas, such as an old name that some apps still use. Each needs its own redirect address and certificate |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google sign-in. Register `<PUBLIC_URL>/v1/auth/callback` as the redirect address |
 | `MICROSOFT_CLIENT_ID`, `MICROSOFT_CLIENT_SECRET` | Microsoft sign-in, same redirect address. At least one provider is needed |
 | `ALLOWED_USERS` | Who may create an account: verified emails or `issuer|subject`, separated by commas. Empty means nobody new; the refusal page shows the ID to add |
-| `SIGNUP=open` | Lets anyone create an account, for the hosted service |
+| `SIGNUP=open` | Lets anyone create an account. Set the relay limits below too |
 | `RELAYS` | `id=host:port`, or `id=tls://host:port` for a relay with its own certificate, separated by commas |
 | `HOST`, `PORT` | Where to listen. Default `127.0.0.1:8080`; put an HTTPS proxy in front |
 | `TRUST_PROXY=1` | Take the client address from the last `X-Forwarded-For` entry. Set it only behind your own proxy; without it, everyone behind the proxy shares one rate limit |
@@ -36,7 +37,9 @@ Relay settings:
 | `CONTROL_URL` | Where to fetch the ticket key at start. Use HTTPS unless both are on one private network |
 | `RELAY_HOST`, `RELAY_PORT` | Where to listen. Default `0.0.0.0:7443` |
 | `RELAY_TLS_CERT`, `RELAY_TLS_KEY` | Certificate files, to accept `tls://`. Read at start, so restart after renewing |
-| `RELAY_MAX_SESSIONS` | Default 500 |
+| `RELAY_MAX_SESSIONS` | Connections in all. Default 500 |
+| `RELAY_ACCOUNT_SESSIONS` | Connections at the same time for each account. Not set means no limit |
+| `RELAY_ACCOUNT_GB_PER_DAY` | Traffic for each account in a UTC day, both directions together. Not set means no limit. Counted in memory, so a restart begins again |
 
 ## Google sign-in
 
