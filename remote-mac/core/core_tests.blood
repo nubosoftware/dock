@@ -85,6 +85,89 @@ test "a stalled link stops encoding, and a slow one lowers the bit rate" {
     assert p.bitrate < 10_000_000
 }
 
+/// Acknowledges a frame each 30 ms for `seconds`, on a link whose delay swings as measured on a VPN over Wi-Fi: often
+/// near 20 ms, and now and then near 100 ms. `more_us` is added to each.
+priv fn swing(mut p: Pacer, mut now: u64, seconds: u64, more_us: u64) {
+    let ms: [u64; 20] = [23, 22, 23, 93, 35, 16, 29, 13, 15, 47, 13, 26, 33, 72, 14, 26, 23, 32, 103, 21]
+    for i in 0..seconds * 33 {
+        now += 30_000
+        let _ = p.begin()
+        let _ = p.finish(false)
+        assert p.ack(p.sent, now - ms[i / 6 % 20] * 1_000 - more_us, now)
+    }
+}
+
+test "a delay that swings does not lower the bit rate, nor keep it low" {
+    let p = Pacer.start(30_000_000)
+    let now: u64 = 5_000_000
+    swing(mut p, mut now, 30, 0)
+    assert p.bitrate >= 25_000_000
+    p.bitrate = 1_000_000
+    swing(mut p, mut now, 30, 0)
+    assert p.bitrate >= 15_000_000
+}
+
+test "a queue on the link lowers the bit rate, also when the delay swings" {
+    let p = Pacer.start(30_000_000)
+    let now: u64 = 5_000_000
+    swing(mut p, mut now, 5, 0)
+    swing(mut p, mut now, 5, 100_000)
+    assert p.bitrate < 15_000_000
+}
+
+test "one frame that is very late lowers the bit rate at once" {
+    let p = Pacer.start(20_000_000)
+    let t: u64 = 5_000_000
+    let _ = fill(mut p)
+    assert p.ack(1, t, t + 20_000)
+    assert p.ack(2, t, t + 400_000)
+    assert p.bitrate == 20_000_000
+    assert p.ack(3, t, t + 700_000)
+    assert p.bitrate <= 14_000_000
+}
+
+test "the later a frame is, the more the bit rate goes down, also for the first one" {
+    let p = Pacer.start(20_000_000)
+    let t: u64 = 5_000_000
+    let _ = fill(mut p)
+    assert p.ack(1, t, t + 2_000_000)
+    assert p.bitrate <= 8_000_000
+}
+
+test "frames sent before the bit rate went down do not lower it again" {
+    let p = Pacer.start(20_000_000)
+    let t: u64 = 5_000_000
+    p.limit = 12
+    while p.sent < 6 {
+        assert p.begin()
+        assert p.finish(false) != 0
+    }
+    assert p.ack(1, t, t + 20_000)
+    for i in 2..6u32 { assert p.ack(i, t + 10_000, t + 700_000 + i.to_u64() * 1_000) }
+    assert p.bitrate == 14_000_000
+    assert p.ack(6, t + 800_000, t + 1_500_000)
+    assert p.bitrate == 9_800_000
+}
+
+test "lost frames lower the bit rate" {
+    let p = Pacer.start(20_000_000)
+    let t: u64 = 5_000_000
+    assert p.lost(t) == 0
+    assert p.bitrate == 20_000_000
+    let n = fill(mut p)
+    assert p.lost(t + 200_001) == n
+    assert p.bitrate <= 15_000_000 && p.bitrate >= p.min_bitrate
+}
+
+test "no picture waits in the encoder, also when the link has room for more" {
+    let p = Pacer.start(20_000_000)
+    p.limit = 12
+    assert p.begin()
+    assert !p.begin()
+    assert p.finish(false) == 1
+    assert p.begin()
+}
+
 test "everything held is released once" {
     let h = Held { keys_lo: 0, keys_hi: 0, buttons: 0 }
     let e = blank()
@@ -464,6 +547,21 @@ test "lost frames stop blocking the pacer after 200 ms when nothing was acknowle
     assert p.may_encode()
     assert !p.ack(1, t, t + 300_000)
     assert p.lost(t + 3_000_000) == 0
+}
+
+test "a large frame that takes long on the reliable channel is not lost" {
+    let p = Pacer.start(20_000_000)
+    let t: u64 = 5_000_000
+    assert p.lost(t) == 0
+    let n = fill(mut p)
+    p.reliable(1)
+    assert p.lost(t + 1_500_000) == 0
+    assert !p.may_encode()
+    assert p.bitrate == 20_000_000
+    // Those after it may be lost, but they get their own time.
+    assert p.ack(1, t, t + 1_600_000)
+    assert p.lost(t + 1_700_000) == 0
+    assert p.lost(t + 2_600_001) == n - 1
 }
 
 test "lost frames count after three times the smoothed time" {

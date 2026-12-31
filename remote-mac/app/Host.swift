@@ -1,6 +1,7 @@
 // Shares this Mac: capture, hardware encode, send, and play back input.
 import AppKit
 import Network
+import os
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -122,8 +123,13 @@ final class TestSource: FrameSource {
     }
 }
 
+/// Encoding a large picture can block the caller for longer than a frame lasts. So the session is only used on a queue of its
+/// own, and the host's queue stays free for input and acknowledgements. Call everything here from the host's queue.
 final class Encoder {
+    private let queue = DispatchQueue(label: "com.nubosoftware.dock.encoder", qos: .userInteractive)
+    /// Only used on `queue`.
     private var session: VTCompressionSession?
+    private var ready = false
     private(set) var width = 0, height = 0
     private(set) var name = "none"
     /// The standard encoder is kept for comparison.
@@ -131,21 +137,28 @@ final class Encoder {
 
     /// Rebuilds the session when the picture size changes. True when it is ready.
     func prepare(width w: Int, height h: Int, bitrate: UInt32) -> Bool {
-        if session != nil && w == width && h == height { return true }
+        if ready && w == width && h == height { return true }
         stop()
+        ready = queue.sync { create(w, h, bitrate) }
+        if ready { width = w; height = h }
+        return ready
+    }
+
+    private func create(_ w: Int, _ h: Int, _ bitrate: UInt32) -> Bool {
         let low = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true] as CFDictionary
         for spec in lowLatency ? [low, nil] : [nil] {
             if VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h), codecType: kCMVideoCodecType_HEVC, encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &session) == noErr { break }
         }
         guard let s = session else { return false }
-        width = w; height = h
         func set(_ k: CFString, _ v: Any) { VTSessionSetProperty(s, key: k, value: v as CFTypeRef) }
         set(kVTCompressionPropertyKey_RealTime, true)
         set(kVTCompressionPropertyKey_AllowFrameReordering, false)
         set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, 60)
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 36_000)
-        setBitrate(bitrate)
+        // Each frame then says how far it is from the picture, see `lumaError`.
+        set(kVTCompressionPropertyKey_CalculateMeanSquaredError, true)
+        set(kVTCompressionPropertyKey_AverageBitRate, bitrate)
         VTCompressionSessionPrepareToEncodeFrames(s)
         var id: CFTypeRef?
         _ = withUnsafeMutablePointer(to: &id) { VTSessionCopyProperty(s, key: kVTCompressionPropertyKey_EncoderID, allocator: nil, valueOut: $0) }
@@ -154,20 +167,39 @@ final class Encoder {
     }
 
     func setBitrate(_ b: UInt32) {
-        guard let session else { return }
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: b as CFNumber)
+        queue.async { [self] in
+            if let session { VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: b as CFNumber) }
+        }
     }
 
     func encode(_ p: CVPixelBuffer, time: UInt64, key: Bool, done: @escaping (CMSampleBuffer?) -> Void) {
-        guard let session else { return done(nil) }
-        let props = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
-        let r = VTCompressionSessionEncodeFrame(session, imageBuffer: p, presentationTimeStamp: CMTime(value: Int64(time), timescale: 1_000_000), duration: .invalid, frameProperties: props, infoFlagsOut: nil) { status, flags, sample in
-            done(status == noErr && !flags.contains(.frameDropped) ? sample : nil)
+        queue.async { [self] in
+            guard let session else { return done(nil) }
+            let props = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+            let r = VTCompressionSessionEncodeFrame(session, imageBuffer: p, presentationTimeStamp: CMTime(value: Int64(time), timescale: 1_000_000), duration: .invalid, frameProperties: props, infoFlagsOut: nil) { status, flags, sample in
+                done(status == noErr && !flags.contains(.frameDropped) ? sample : nil)
+            }
+            if r != noErr { done(nil) }
         }
-        if r != noErr { done(nil) }
     }
 
-    func stop() { if let session { VTCompressionSessionInvalidate(session) }; session = nil }
+    func stop() {
+        ready = false
+        queue.async { [self] in
+            guard let session else { return }
+            // The pacer waits for an answer to each picture, also those still inside.
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(session)
+            self.session = nil
+        }
+    }
+
+    /// Mean squared error of the brightness. Nil when the encoder does not say.
+    static func lumaError(_ s: CMSampleBuffer) -> Double? {
+        let first = (CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: false) as? [[CFString: Any]])?.first
+        let metrics = first?[kVTSampleAttachmentKey_QualityMetrics] as? [CFString: Any]
+        return (metrics?[kVTSampleAttachmentQualityMetricsKey_LumaMeanSquaredError] as? NSNumber)?.doubleValue
+    }
 }
 
 /// Plays the viewer's input on this Mac.
@@ -304,11 +336,16 @@ final class Host {
     private var lastShape = Data(), pointerTicks = 0, pointerBusy = 0
     private var encoder = Encoder()
     private var pacer = rd_Pacer()
+    /// When each frame that is not acknowledged yet was sent.
+    private var sentAt: [UInt32: UInt64] = [:]
     private let input: InputPlayer
     private var waiting: (CVPixelBuffer, UInt64)?
     /// The newest picture, to send again when the screen is still and one got lost.
     private var latest: CVPixelBuffer?
     private var lastTime: UInt64 = 0
+    /// How often the newest picture was sent again to make it sharper, and since when.
+    private var repeats = 0, softSince: UInt64?
+    private var loggedUs: UInt64 = 0
     private var needKey = true
     /// Encodes of an old viewer must not count for a new one.
     private var generation = 0
@@ -376,8 +413,8 @@ final class Host {
         needKey = true
         udpPath = nil; videoChannel = nil; lossTimer?.cancel(); lossTimer = nil; endNote = nil
         viewerDrags = false; dragLooks = 0; dragList = nil
-        waiting = nil; latest = nil
-        rd_pacer_start(options.bitrate, &pacer)
+        waiting = nil; latest = nil; repeats = 0; softSince = nil; loggedUs = 0
+        rd_pacer_start(options.bitrate, &pacer); sentAt = [:]
         p.onMessage = { [weak self] h, body in self?.handle(h, body) }
         p.onClose = { [weak self, weak p] _ in if let self, let p, self.peer === p { self.end() } }
         onViewer(name)
@@ -401,7 +438,12 @@ final class Host {
         guard peer != nil, source == nil, !extraBusy else { return }
         let s = options.makeSource(queue, pointer == nil)
         s.onFrame = { [weak self] b, t in self?.offer(b, t) }
-        s.onStop = { [weak self] why in self?.onStatus(why); self?.peer?.close(why, bye: Int(BYE_CAPTURE)) }
+        // It may come on any queue, and late, when another source has taken its place.
+        s.onStop = { [weak self, weak s] why in self?.queue.async {
+            guard let self, let s, self.source === s else { return }
+            self.onStatus(why)
+            self.peer?.close(why, bye: Int(BYE_CAPTURE))
+        } }
         source = s
         s.start()
     }
@@ -665,10 +707,11 @@ final class Host {
         switch Int(h.kind) {
         case Int(MSG_ACK):
             let old = pacer.bitrate, now = nowUs()
-            guard rd_pacer_ack(&pacer, h.id, h.time_us, now) == 1 else { return }
+            guard let sent = sentAt[h.id], h.time_us <= now, rd_pacer_ack(&pacer, h.id, sent, now) == 1 else { return }
+            sentAt = sentAt.filter { $0.key > h.id }
             latencies.append(UInt32(clamping: now - h.time_us))
             if latencies.count > 20_000 { latencies.removeFirst(10_000) }
-            if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate) }
+            if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate); logRate(now) }
             pump()
         case Int(MSG_EVENT):
             guard options.allowControl else { return }
@@ -700,6 +743,7 @@ final class Host {
         if waiting != nil { skipped += 1 }
         waiting = (b, t)
         latest = b
+        repeats = 0; softSince = nil
         pump()
     }
 
@@ -751,6 +795,7 @@ final class Host {
         let id = rd_pacer_finish(&pacer, copied == noErr ? 0 : 1)
         guard id != 0 else { needKey = true; return sendAgainSoon() }
         frames += 1
+        sentAt[id] = nowUs()
         // Keyframes, with their CONFIG, and big frames stay reliable and in order on `control`.
         if let v = videoChannel, notSync, data.count <= Self.videoMax {
             var h = rd_Header(kind: UInt32(MSG_FRAME), flags: 0, len: UInt32(data.count), id: id, time_us: time)
@@ -761,9 +806,46 @@ final class Host {
             if v.sendVideo(m) { udpFrames += 1 } else { skipped += 1 }
         } else {
             controlFrames += 1
+            rd_pacer_reliable(&pacer, id)
             peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: id, time: time, body: data)
         }
+        sharpen(Encoder.lumaError(sample))
         pump()
+    }
+
+    // Sharp text on a still screen
+
+    /// A page of text looks sharp below this (45 dB).
+    private static let sharpError = 2.0
+    /// About three seconds, for a picture that never gets there.
+    private static let maxRepeats = 90
+    private static let log = Logger(subsystem: "com.nubosoftware.dock", category: "video")
+
+    /// At a low bit rate the first picture after a large change, such as another tab, is soft. Each frame after it adds
+    /// detail, but a still screen gives none, so the same picture is sent again until it is sharp. The pacer counts these
+    /// like any other frame, and a new picture takes their place.
+    private func sharpen(_ error: Double?) {
+        guard let error, error > Self.sharpError, repeats < Self.maxRepeats else {
+            if let since = softSince {
+                Self.log.notice("still picture: error \(error ?? -1, format: .fixed(precision: 1)) after \((nowUs() - since) / 1000) ms, sent again \(self.repeats) times, \(self.pacer.bitrate / 1000) kbit/s")
+                softSince = nil
+            }
+            return
+        }
+        if softSince == nil { softSince = nowUs() }
+        let g = generation, shown = latest
+        queue.asyncAfter(deadline: .now() + .milliseconds(33)) { [weak self] in
+            guard let self, self.generation == g, self.waiting == nil, self.latest === shown else { return }
+            self.repeats += 1
+            self.sendAgain()
+        }
+    }
+
+    /// To find out why a picture is soft or slow, see README. At most once a second.
+    private func logRate(_ now: UInt64) {
+        guard now - loggedUs >= 1_000_000 else { return }
+        loggedUs = now
+        Self.log.notice("bit rate \(self.pacer.bitrate / 1000) kbit/s, acknowledged after \(self.pacer.smooth_us / 1000) ms, best \(self.pacer.best_us / 1000) ms")
     }
 
     /// The decoder's setup data: each HEVC parameter set after its length in two bytes.
@@ -813,7 +895,10 @@ final class Host {
 
     private func countLost() {
         guard videoChannel != nil else { return }
-        if rd_pacer_lost(&pacer, nowUs()) > 0 { pump() }
+        let old = pacer.bitrate, now = nowUs()
+        guard rd_pacer_lost(&pacer, now) > 0 else { return }
+        if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate); logRate(now) }
+        pump()
     }
 
     func videoCounts() -> (udp: Int, control: Int, keyRequests: Int) { queue.sync { (udpFrames, controlFrames, keyRequests) } }

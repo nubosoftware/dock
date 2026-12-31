@@ -10,31 +10,40 @@ pub struct Pacer {
     pub acked: u32
     /// Frames inside the encoder.
     pub encoding: u32
-    /// Most frames allowed between capture and acknowledgement.
+    /// Most frames allowed between capture and acknowledgement. At most MAX_ENCODING of them are in the encoder.
     pub limit: u32
     pub bitrate: u32
     pub min_bitrate: u32
     pub max_bitrate: u32
-    /// Best and smoothed time from capture to acknowledgement.
+    /// Best and smoothed time from sending to acknowledgement. Time in the encoder is not in it: a busy encoder is not a
+    /// slow link, and a lower bit rate would not make it faster.
     pub best_us: u32
     pub smooth_us: u32
-    pub pad: u32
-    pub changed_us: u64
+    /// The fastest acknowledgement since `window_us`, and how many came.
+    pub low_us: u32
+    pub window_us: u64
+    /// When the bit rate last went down.
+    pub slower_us: u64
+    pub samples: u32
+    /// The last frame that was sent on a reliable channel.
+    pub sure: u32
     /// When an acknowledgement last came, or when `lost` last saw nothing in flight.
     pub progress_us: u64
 }
 
 priv const FRAME_US: u32 = 16_667
+/// A second one would only wait there and get old: measured up to 4K, it brings no more pictures a second.
+priv const MAX_ENCODING: u32 = 1
 
 pub fn Pacer.start(bitrate: u32) -> Pacer {
     Pacer {
         sent: 0, acked: 0, encoding: 0, limit: 3,
         bitrate: bitrate, min_bitrate: 1_000_000, max_bitrate: std.num.max(bitrate, 1_000_000),
-        best_us: 0, smooth_us: 0, pad: 0, changed_us: 0, progress_us: 0,
+        best_us: 0, smooth_us: 0, low_us: 0, window_us: 0, slower_us: 0, samples: 0, sure: 0, progress_us: 0,
     }
 }
 
-pub fn Pacer.may_encode(p: Pacer) -> bool { p.encoding + (p.sent - p.acked) < p.limit }
+pub fn Pacer.may_encode(p: Pacer) -> bool { p.encoding < MAX_ENCODING && p.encoding + (p.sent - p.acked) < p.limit }
 
 pub fn Pacer.begin(mut p: Pacer) -> bool {
     if !p.may_encode() { return false }
@@ -51,44 +60,84 @@ pub fn Pacer.finish(mut p: Pacer, dropped: bool) -> u32 {
     p.sent
 }
 
-/// Takes an acknowledgement. False for one that was never due.
-pub fn Pacer.ack(mut p: Pacer, id: u32, captured_us: u64, now_us: u64) -> bool {
-    if id <= p.acked || id > p.sent || captured_us > now_us { return false }
+/// Takes an acknowledgement. `sent_us` is when the frame was sent. False for one that was never due.
+pub fn Pacer.ack(mut p: Pacer, id: u32, sent_us: u64, now_us: u64) -> bool {
+    if id <= p.acked || id > p.sent || sent_us > now_us { return false }
     p.acked = id
     p.progress_us = now_us
-    let sample = std.num.min(now_us - captured_us, 10_000_000).to_u32()
+    let sample = std.num.min(now_us - sent_us, 10_000_000).to_u32()
     if p.best_us == 0 || sample < p.best_us { p.best_us = sample }
     p.smooth_us = if p.smooth_us == 0 { sample } else { (p.smooth_us * 7 + sample) / 8 }
     p.limit = std.num.clamp(p.best_us / FRAME_US + 3, 3, 12)
-    let since = now_us - std.num.min(p.changed_us, now_us)
-    if p.smooth_us > p.best_us + 40_000 && since > 200_000 {
-        p.bitrate = std.num.max(p.bitrate / 100 * 85, p.min_bitrate)
-        // Drift up, so that one lucky sample does not hold the rate down for ever.
-        p.best_us += p.best_us / 50 + 1
-        p.changed_us = now_us
-    } else if p.smooth_us < p.best_us + 15_000 && since > 1_000_000 && p.bitrate < p.max_bitrate {
-        p.bitrate = std.num.min(p.bitrate / 100 * 105, p.max_bitrate)
-        p.changed_us = now_us
-    }
+    p.judge(sample, sent_us, now_us)
     true
 }
 
+/// Sets the bit rate by the fastest frame of each half second. A queue on the link delays every frame. Wi-Fi, a VPN and
+/// large frames, which take several round trips, delay only some, and a lower bit rate would not help against those.
+priv fn Pacer.judge(mut p: Pacer, sample: u32, sent_us: u64, now_us: u64) {
+    // A frame from before says nothing about the new bit rate.
+    if sent_us < p.slower_us { return }
+    if p.samples == 0 {
+        p.window_us = now_us
+        p.low_us = sample
+    }
+    p.low_us = std.num.min(p.low_us, sample)
+    p.samples += 1
+    // Few frames get through a link this slow, so do not wait for more. No link is this slow without a queue, so it also
+    // counts for the first frame, when no best time is known yet.
+    if sample > 1_000_000 {
+        p.slower(40, now_us)
+        return
+    }
+    if sample > p.best_us + 500_000 {
+        p.slower(70, now_us)
+        return
+    }
+    if p.samples < WINDOW_FRAMES || now_us < p.window_us + WINDOW_US { return }
+    p.samples = 0
+    let queue = p.low_us - std.num.min(p.best_us, p.low_us)
+    if queue > 40_000 {
+        p.slower(if queue > 150_000 { 70 } else { 85 }, now_us)
+        // Drift up, so that one lucky sample does not hold the rate down for ever.
+        p.best_us += p.best_us / 50 + 1
+    } else if queue < 25_000 {
+        p.bitrate = std.num.min(p.bitrate / 100 * 110, p.max_bitrate)
+    }
+}
+
+priv fn Pacer.slower(mut p: Pacer, percent: u32, now_us: u64) {
+    p.bitrate = std.num.max(p.bitrate / 100 * percent, p.min_bitrate)
+    p.slower_us = now_us
+    p.samples = 0
+}
+
+priv const WINDOW_US: u64 = 500_000
+priv const WINDOW_FRAMES: u32 = 8
+
+/// Says that a frame was sent on a reliable channel: it comes, however long it takes.
+pub fn Pacer.reliable(mut p: Pacer, id: u32) { p.sure = std.num.max(p.sure, id) }
+
 /// Frames sent on an unreliable channel may never be acknowledged. Call this now and then: when nothing has
 /// progressed for `lost_after_us`, every frame still waiting counts as gone, so that it stops blocking `may_encode`.
-/// Returns how many. The viewer will ask for a keyframe when it sees the gap.
+/// Returns how many, and lowers the bit rate: a link that is too full loses frames, and then no acknowledgement tells of
+/// it. The viewer will ask for a keyframe when it sees the gap.
 pub fn Pacer.lost(mut p: Pacer, now_us: u64) -> u32 {
     if p.sent == p.acked {
         p.progress_us = std.num.max(p.progress_us, now_us)
         return 0
     }
+    // Still on its way. Sending more would only make it, and everything after it, later.
+    if p.sure > p.acked { return 0 }
     if now_us < p.progress_us || now_us - p.progress_us <= p.lost_after_us() { return 0 }
     let n = p.sent - p.acked
     p.acked = p.sent
     p.progress_us = now_us
+    p.slower(70, now_us)
     n
 }
 
-/// Three smoothed times from capture to acknowledgement, so that a burst which loses the whole window costs
+/// Three smoothed times from sending to acknowledgement, so that a burst which loses the whole window costs
 /// little more than one round trip. Never under 200 ms, which is also the wait before any acknowledgement came,
 /// so that a little jitter loses nothing, and never over 1 s.
 pub fn Pacer.lost_after_us(p: Pacer) -> u64 {
