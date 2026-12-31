@@ -105,6 +105,9 @@ pub fn flow_ask(mut f: rd.Flow) -> u32 { flag(f.ask()) }
 @export("rd_flow_answer")
 pub fn flow_answer(mut f: rd.Flow, took_us: u64) { f.answer(took_us) }
 
+@export("rd_pacer_reliable")
+pub fn pacer_reliable(mut p: rd.Pacer, id: u32) { p.reliable(id) }
+
 @export("rd_pacer_lost")
 pub fn pacer_lost(mut p: rd.Pacer, now_us: u64) -> u32 { p.lost(now_us) }
 

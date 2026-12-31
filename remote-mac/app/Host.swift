@@ -806,6 +806,7 @@ final class Host {
             if v.sendVideo(m) { udpFrames += 1 } else { skipped += 1 }
         } else {
             controlFrames += 1
+            rd_pacer_reliable(&pacer, id)
             peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: id, time: time, body: data)
         }
         sharpen(Encoder.lumaError(sample))
@@ -894,7 +895,10 @@ final class Host {
 
     private func countLost() {
         guard videoChannel != nil else { return }
-        if rd_pacer_lost(&pacer, nowUs()) > 0 { pump() }
+        let old = pacer.bitrate, now = nowUs()
+        guard rd_pacer_lost(&pacer, now) > 0 else { return }
+        if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate); logRate(now) }
+        pump()
     }
 
     func videoCounts() -> (udp: Int, control: Int, keyRequests: Int) { queue.sync { (udpFrames, controlFrames, keyRequests) } }
