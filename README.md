@@ -153,6 +153,8 @@ The app is Swift, with a small core in [Blood](https://github.com/anomalyco/bloo
 
 ## Contributing
 
+We build Nubo Dock with AI coding agents: for the design, the code and the tests. A developer directs the agent, reviews the design and the code, and is responsible for what is in the pull request.
+
 Issues and pull requests are welcome. For a larger change, please open an issue first. Before sending a pull request, run the tests for the part you changed:
 
     (cd backend && npm ci && npm run check && npm test)

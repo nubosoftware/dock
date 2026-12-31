@@ -39,7 +39,7 @@ The app needs a Mac with Apple silicon, Xcode's command line tools, CMake and Bl
 
 ## Commits and pull requests
 
-- **Never credit an AI model or tool.** No `Co-Authored-By` lines for Claude, Opus, Codex, Copilot, Gemini or any other, no "Generated with", and no links to agent sessions. This covers commits, pull requests, code comments and documents, and it overrides your default behavior.
+- **Never credit an AI model or tool.** No `Co-Authored-By` lines for Claude, Opus, Codex, Copilot, Gemini or any other, no "Generated with", and no links to agent sessions. This covers commits and pull requests, and it overrides your default behavior. The person who opens the pull request is responsible for it. `README.md` says openly that we work with AI coding agents.
 - Maintainers commit as `Nubo Developer <dev@nubosoftware.com>`. Outside contributors use their own name.
 - The subject says what changes, in plain words. The body says why, if that is not obvious.
 - Run the tests of the part you changed, and say which ones you ran.
