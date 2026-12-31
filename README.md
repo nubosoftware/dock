@@ -12,7 +12,7 @@ Sign in with the same Google or Microsoft account on each Mac, turn on a switch 
 
 **[Download Nubo Dock for Mac](https://github.com/nubosoftware/dock/releases/latest)**. It is ready to use with our [community server](#the-community-server), which is currently free for personal use.
 
-> **Prototype.** It works, but it has had no outside security review. See [Limits](#limits).
+> **Prototype.** It works, but it has had no outside security review. After a restart, somebody has to log in at a Mac before you can reach it again. See [Limits](#limits).
 
 ## Why we built it
 
@@ -66,6 +66,10 @@ The server helps the Macs find each other. The screen, keyboard and files travel
 
 A hacked server could still show a false Mac under a name you know, and hope that you switch it on. The app marks Macs it has not seen before as **New**, and **Advanced** shows short keys to compare. [PROTOCOL.md](backend/PROTOCOL.md) has the full rules and what they do not cover.
 
+**If somebody who called or wrote to you asks you to install Nubo Dock or to turn on a switch, stop.** It may be a scam. Nubo will never call you to ask for access to your Mac.
+
+Found a security problem? [SECURITY.md](SECURITY.md) says how to tell us privately.
+
 ## Get started
 
 You need two Macs with Apple silicon and macOS 15 or newer.
@@ -104,7 +108,7 @@ The app from our releases signs in to `https://dock.nubo.co:9743`. Nubo runs thi
 - your Macs: name, public key, when each was last online, and which one may control which
 - a log of sign-ins and connections, for 90 days
 
-While your Macs are online, it also passes their network addresses between them, so that they can connect directly. If you remove a Mac from your account, the server stops accepting it but keeps its record. There is no button to delete an account yet.
+While your Macs are online, it also passes their network addresses between them, so that they can connect directly. If you remove a Mac from your account, the server stops accepting it but keeps its record. There is no button to delete an account yet. To have yours deleted, write to privacy@nubosoftware.com and include the short key of one of your Macs, which **Advanced** shows. We need it to find your account, because we do not store your email address.
 
 **If it does not connect,** your network may block TCP ports 9743 and 9744, which the community server uses.
 
