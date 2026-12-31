@@ -85,6 +85,15 @@ test "a stalled link stops encoding, and a slow one lowers the bit rate" {
     assert p.bitrate < 10_000_000
 }
 
+test "no picture waits in the encoder, also when the link has room for more" {
+    let p = Pacer.start(20_000_000)
+    p.limit = 12
+    assert p.begin()
+    assert !p.begin()
+    assert p.finish(false) == 1
+    assert p.begin()
+}
+
 test "everything held is released once" {
     let h = Held { keys_lo: 0, keys_hi: 0, buttons: 0 }
     let e = blank()

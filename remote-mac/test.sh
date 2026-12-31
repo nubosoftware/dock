@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run build.sh first. `./test.sh trust` checks keys and refusals, `./test.sh access` who may control whom and asking for it,
-# `./test.sh session` lost connections and goodbyes, `./test.sh sharp` text after a large change, `./test.sh keys` which keys go to the other Mac, `./test.sh cover` black screens, `./test.sh unlock` the lock screen, `./test.sh screen` virtual screens, `./test.sh clipboard` copy and paste, `./test.sh files` copied files,
+# `./test.sh session` lost connections and goodbyes, `./test.sh sharp` text after a large change, `./test.sh pace` bit rate and input while the encoder is busy, `./test.sh keys` which keys go to the other Mac, `./test.sh cover` black screens, `./test.sh unlock` the lock screen, `./test.sh screen` virtual screens, `./test.sh clipboard` copy and paste, `./test.sh files` copied files,
 # `./test.sh update` when an update may be installed,
 # `./test.sh udp` the WebRTC path on this Mac. `./test.sh account` checks sign-in and the control channel, and
 # `./test.sh relay` connecting through the relay. Those two, and a part of `access`, start the backend's dev server
@@ -24,7 +24,7 @@ run() {
     "$T/MacOS/NuboDock" > "$OUT/$1.txt" 2>&1 && echo "$1: passed" || { cat "$OUT/$1.txt"; echo "$1: FAILED"; return 1; }
     [ -z "${VERBOSE:-}" ] || cat "$OUT/$1.txt"
 }
-[ $# -gt 0 ] || set -- trust access session sharp keys cover unlock screen clipboard files update udp account relay
+[ $# -gt 0 ] || set -- trust access session sharp pace keys cover unlock screen clipboard files update udp account relay
 PIDS=
 for t; do
     if { [ "$t" = account ] || [ "$t" = relay ]; } && [ ! -d "$BACKEND/node_modules" ]; then echo "$t: skipped, no backend at BACKEND"; continue; fi

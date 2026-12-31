@@ -25,7 +25,7 @@ pub fn pacer_begin(mut p: rd.Pacer) -> u32 { flag(p.begin()) }
 pub fn pacer_finish(mut p: rd.Pacer, dropped: u32) -> u32 { p.finish(dropped != 0) }
 
 @export("rd_pacer_ack")
-pub fn pacer_ack(mut p: rd.Pacer, id: u32, captured_us: u64, now_us: u64) -> u32 { flag(p.ack(id, captured_us, now_us)) }
+pub fn pacer_ack(mut p: rd.Pacer, id: u32, sent_us: u64, now_us: u64) -> u32 { flag(p.ack(id, sent_us, now_us)) }
 
 @export("rd_held_apply")
 pub fn held_apply(mut h: rd.Held, e: rd.Input) { h.apply(e) }

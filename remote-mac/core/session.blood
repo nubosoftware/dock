@@ -10,12 +10,13 @@ pub struct Pacer {
     pub acked: u32
     /// Frames inside the encoder.
     pub encoding: u32
-    /// Most frames allowed between capture and acknowledgement.
+    /// Most frames allowed between capture and acknowledgement. At most MAX_ENCODING of them are in the encoder.
     pub limit: u32
     pub bitrate: u32
     pub min_bitrate: u32
     pub max_bitrate: u32
-    /// Best and smoothed time from capture to acknowledgement.
+    /// Best and smoothed time from sending to acknowledgement. Time in the encoder is not in it: a busy encoder is not a
+    /// slow link, and a lower bit rate would not make it faster.
     pub best_us: u32
     pub smooth_us: u32
     pub pad: u32
@@ -25,6 +26,8 @@ pub struct Pacer {
 }
 
 priv const FRAME_US: u32 = 16_667
+/// A second one would only wait there and get old: measured up to 4K, it brings no more pictures a second.
+priv const MAX_ENCODING: u32 = 1
 
 pub fn Pacer.start(bitrate: u32) -> Pacer {
     Pacer {
@@ -34,7 +37,7 @@ pub fn Pacer.start(bitrate: u32) -> Pacer {
     }
 }
 
-pub fn Pacer.may_encode(p: Pacer) -> bool { p.encoding + (p.sent - p.acked) < p.limit }
+pub fn Pacer.may_encode(p: Pacer) -> bool { p.encoding < MAX_ENCODING && p.encoding + (p.sent - p.acked) < p.limit }
 
 pub fn Pacer.begin(mut p: Pacer) -> bool {
     if !p.may_encode() { return false }
@@ -51,12 +54,12 @@ pub fn Pacer.finish(mut p: Pacer, dropped: bool) -> u32 {
     p.sent
 }
 
-/// Takes an acknowledgement. False for one that was never due.
-pub fn Pacer.ack(mut p: Pacer, id: u32, captured_us: u64, now_us: u64) -> bool {
-    if id <= p.acked || id > p.sent || captured_us > now_us { return false }
+/// Takes an acknowledgement. `sent_us` is when the frame was sent. False for one that was never due.
+pub fn Pacer.ack(mut p: Pacer, id: u32, sent_us: u64, now_us: u64) -> bool {
+    if id <= p.acked || id > p.sent || sent_us > now_us { return false }
     p.acked = id
     p.progress_us = now_us
-    let sample = std.num.min(now_us - captured_us, 10_000_000).to_u32()
+    let sample = std.num.min(now_us - sent_us, 10_000_000).to_u32()
     if p.best_us == 0 || sample < p.best_us { p.best_us = sample }
     p.smooth_us = if p.smooth_us == 0 { sample } else { (p.smooth_us * 7 + sample) / 8 }
     p.limit = std.num.clamp(p.best_us / FRAME_US + 3, 3, 12)
@@ -88,7 +91,7 @@ pub fn Pacer.lost(mut p: Pacer, now_us: u64) -> u32 {
     n
 }
 
-/// Three smoothed times from capture to acknowledgement, so that a burst which loses the whole window costs
+/// Three smoothed times from sending to acknowledgement, so that a burst which loses the whole window costs
 /// little more than one round trip. Never under 200 ms, which is also the wait before any acknowledgement came,
 /// so that a little jitter loses nothing, and never over 1 s.
 pub fn Pacer.lost_after_us(p: Pacer) -> u64 {

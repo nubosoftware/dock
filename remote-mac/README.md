@@ -39,7 +39,7 @@ End the host line with `screen` to use the real screen. `RD_STANDARD=1` picks th
 ## How it works
 
 - Video is HEVC from the Mac's video hardware. Nothing is captured until a viewer connects.
-- The host skips frames when the viewer falls behind, so delay does not build up.
+- The host skips frames when the viewer falls behind, so delay does not build up. It lowers the bit rate when acknowledgements take longer after a frame was sent. Time in the encoder does not count, and the encoder has a queue of its own, because at 4K it takes longer than a frame lasts, and input must not wait for it.
 - At a low bit rate, the first picture after a large change, such as another tab, is soft. A still screen gives no more pictures, so the host sends the same one again until the encoder reports that it is sharp, for about three seconds at most. Bit rate and delay are in the log: `/usr/bin/log show --last 10m --predicate 'subsystem == "com.nubosoftware.dock" AND category == "video"'`.
 - Each Mac has a P-256 device key in its Secure Enclave. Connections use TLS 1.3, by Apple's Network framework, and both sides must prove a key that the other one trusts.
 - Who may control this Mac is a list of keys that only this Mac keeps. Turning on the switch next to a Mac puts its key there, and only that gives access (`Access.swift`). The server passes on the question "may I?" and tells the others who allows them, for display only. A hacked server could show a false Mac under a known name; the window marks a Mac that was never used or allowed as New, and Advanced shows short keys to compare.
