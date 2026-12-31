@@ -1,6 +1,7 @@
 // Shares this Mac: capture, hardware encode, send, and play back input.
 import AppKit
 import Network
+import os
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -145,6 +146,8 @@ final class Encoder {
         set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, 60)
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 36_000)
+        // Each frame then says how far it is from the picture, see `lumaError`.
+        set(kVTCompressionPropertyKey_CalculateMeanSquaredError, true)
         setBitrate(bitrate)
         VTCompressionSessionPrepareToEncodeFrames(s)
         var id: CFTypeRef?
@@ -168,6 +171,13 @@ final class Encoder {
     }
 
     func stop() { if let session { VTCompressionSessionInvalidate(session) }; session = nil }
+
+    /// Mean squared error of the brightness. Nil when the encoder does not say.
+    static func lumaError(_ s: CMSampleBuffer) -> Double? {
+        let first = (CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: false) as? [[CFString: Any]])?.first
+        let metrics = first?[kVTSampleAttachmentKey_QualityMetrics] as? [CFString: Any]
+        return (metrics?[kVTSampleAttachmentQualityMetricsKey_LumaMeanSquaredError] as? NSNumber)?.doubleValue
+    }
 }
 
 /// Plays the viewer's input on this Mac.
@@ -309,6 +319,9 @@ final class Host {
     /// The newest picture, to send again when the screen is still and one got lost.
     private var latest: CVPixelBuffer?
     private var lastTime: UInt64 = 0
+    /// How often the newest picture was sent again to make it sharper, and since when.
+    private var repeats = 0, softSince: UInt64?
+    private var loggedUs: UInt64 = 0
     private var needKey = true
     /// Encodes of an old viewer must not count for a new one.
     private var generation = 0
@@ -376,7 +389,7 @@ final class Host {
         needKey = true
         udpPath = nil; videoChannel = nil; lossTimer?.cancel(); lossTimer = nil; endNote = nil
         viewerDrags = false; dragLooks = 0; dragList = nil
-        waiting = nil; latest = nil
+        waiting = nil; latest = nil; repeats = 0; softSince = nil; loggedUs = 0
         rd_pacer_start(options.bitrate, &pacer)
         p.onMessage = { [weak self] h, body in self?.handle(h, body) }
         p.onClose = { [weak self, weak p] _ in if let self, let p, self.peer === p { self.end() } }
@@ -668,7 +681,7 @@ final class Host {
             guard rd_pacer_ack(&pacer, h.id, h.time_us, now) == 1 else { return }
             latencies.append(UInt32(clamping: now - h.time_us))
             if latencies.count > 20_000 { latencies.removeFirst(10_000) }
-            if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate) }
+            if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate); logRate(now) }
             pump()
         case Int(MSG_EVENT):
             guard options.allowControl else { return }
@@ -700,6 +713,7 @@ final class Host {
         if waiting != nil { skipped += 1 }
         waiting = (b, t)
         latest = b
+        repeats = 0; softSince = nil
         pump()
     }
 
@@ -763,7 +777,43 @@ final class Host {
             controlFrames += 1
             peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: id, time: time, body: data)
         }
+        sharpen(Encoder.lumaError(sample))
         pump()
+    }
+
+    // Sharp text on a still screen
+
+    /// A page of text looks sharp below this (45 dB).
+    private static let sharpError = 2.0
+    /// About three seconds, for a picture that never gets there.
+    private static let maxRepeats = 90
+    private static let log = Logger(subsystem: "com.nubosoftware.dock", category: "video")
+
+    /// At a low bit rate the first picture after a large change, such as another tab, is soft. Each frame after it adds
+    /// detail, but a still screen gives none, so the same picture is sent again until it is sharp. The pacer counts these
+    /// like any other frame, and a new picture takes their place.
+    private func sharpen(_ error: Double?) {
+        guard let error, error > Self.sharpError, repeats < Self.maxRepeats else {
+            if let since = softSince {
+                Self.log.notice("still picture: error \(error ?? -1, format: .fixed(precision: 1)) after \((nowUs() - since) / 1000) ms, sent again \(self.repeats) times, \(self.pacer.bitrate / 1000) kbit/s")
+                softSince = nil
+            }
+            return
+        }
+        if softSince == nil { softSince = nowUs() }
+        let g = generation, shown = latest
+        queue.asyncAfter(deadline: .now() + .milliseconds(33)) { [weak self] in
+            guard let self, self.generation == g, self.waiting == nil, self.latest === shown else { return }
+            self.repeats += 1
+            self.sendAgain()
+        }
+    }
+
+    /// To find out why a picture is soft or slow, see README. At most once a second.
+    private func logRate(_ now: UInt64) {
+        guard now - loggedUs >= 1_000_000 else { return }
+        loggedUs = now
+        Self.log.notice("bit rate \(self.pacer.bitrate / 1000) kbit/s, acknowledged after \(self.pacer.smooth_us / 1000) ms, best \(self.pacer.best_us / 1000) ms")
     }
 
     /// The decoder's setup data: each HEVC parameter set after its length in two bytes.
