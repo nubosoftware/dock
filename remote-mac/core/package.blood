@@ -1,7 +1,7 @@
 Package {
     name: "rd"
     version: "0.1.0"
-    toolchain: "0.0.25"
+    toolchain: "0.0.30"
     // No files, network, clock or random numbers: whatever the core needs is passed in.
     caps: []
     ffi: Ffi { symbols: ["rd_*"] }

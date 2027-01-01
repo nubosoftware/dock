@@ -18,7 +18,7 @@ Read `remote-mac/README.md` or `backend/README.md` before changing that part.
 
 ## Build and test
 
-The app needs a Mac with Apple silicon, Xcode's command line tools, CMake and Blood 0.0.25.
+The app needs a Mac with Apple silicon, Xcode's command line tools, CMake and Blood 0.0.30.
 
     git submodule update --init --recursive
     (cd backend && npm ci && npm run check && npm test)
