@@ -15,18 +15,6 @@ pub fn put_input(e: rd.Input, mut out: [u8]) -> u32 { flag(rd.put_input(e, mut o
 @export("rd_parse_input")
 pub fn parse_input(src: [u8], mut e: rd.Input) -> u32 { flag(rd.parse_input(src, mut e)) }
 
-@export("rd_pacer_start")
-pub fn pacer_start(bitrate: u32, mut p: rd.Pacer) { p = rd.Pacer.start(bitrate) }
-
-@export("rd_pacer_begin")
-pub fn pacer_begin(mut p: rd.Pacer) -> u32 { flag(p.begin()) }
-
-@export("rd_pacer_finish")
-pub fn pacer_finish(mut p: rd.Pacer, dropped: u32) -> u32 { p.finish(dropped != 0) }
-
-@export("rd_pacer_ack")
-pub fn pacer_ack(mut p: rd.Pacer, id: u32, sent_us: u64, now_us: u64) -> u32 { flag(p.ack(id, sent_us, now_us)) }
-
 @export("rd_held_apply")
 pub fn held_apply(mut h: rd.Held, e: rd.Input) { h.apply(e) }
 
@@ -105,12 +93,6 @@ pub fn flow_ask(mut f: rd.Flow) -> u32 { flag(f.ask()) }
 @export("rd_flow_answer")
 pub fn flow_answer(mut f: rd.Flow, took_us: u64) { f.answer(took_us) }
 
-@export("rd_pacer_reliable")
-pub fn pacer_reliable(mut p: rd.Pacer, id: u32) { p.reliable(id) }
-
-@export("rd_pacer_lost")
-pub fn pacer_lost(mut p: rd.Pacer, now_us: u64) -> u32 { p.lost(now_us) }
-
 @export("rd_ping_flags")
 pub fn ping_flags(s: rd.PingState) -> u32 { rd.ping_flags(s) }
 
@@ -128,3 +110,36 @@ pub fn order_tick(mut o: rd.Order, now_us: u64) { o.tick(now_us) }
 
 @export("rd_order_next")
 pub fn order_next(mut o: rd.Order, now_us: u64, mut s: rd.Step) -> u32 { flag(o.next(now_us, mut s)) }
+
+@export("rd_sender_start")
+pub fn sender_start(bitrate: u32, mut s: rd.Sender) { s = rd.Sender.start(bitrate) }
+
+@export("rd_sender_picture")
+pub fn sender_picture(mut s: rd.Sender) -> u32 { flag(s.picture()) }
+
+@export("rd_sender_forget")
+pub fn sender_forget(mut s: rd.Sender) { s.forget() }
+
+@export("rd_sender_want_key")
+pub fn sender_want_key(mut s: rd.Sender) { s.want_key() }
+
+@export("rd_sender_again")
+pub fn sender_again(mut s: rd.Sender) -> u32 { flag(s.again()) }
+
+@export("rd_sender_sharper")
+pub fn sender_sharper(mut s: rd.Sender, serial: u32) -> u32 { flag(s.sharper(serial)) }
+
+@export("rd_sender_begin")
+pub fn sender_begin(mut s: rd.Sender, captured_us: u64, width: u32, height: u32, mut e: rd.Encode) -> u32 { flag(s.begin(captured_us, width, height, mut e)) }
+
+@export("rd_sender_encoded")
+pub fn sender_encoded(mut s: rd.Sender, result: u32, sync: u32, len: u64, udp: u32, now_us: u64, mut p: rd.Placed) { s.encoded(result, sync != 0, len, udp != 0, now_us, mut p) }
+
+@export("rd_sender_sharpness")
+pub fn sender_sharpness(mut s: rd.Sender, error: u32, now_us: u64) -> u64 { s.sharpness(error, now_us) }
+
+@export("rd_sender_ack")
+pub fn sender_ack(mut s: rd.Sender, id: u32, frame_time_us: u64, now_us: u64) -> u32 { s.ack(id, frame_time_us, now_us) }
+
+@export("rd_sender_lost")
+pub fn sender_lost(mut s: rd.Sender, now_us: u64) -> u32 { s.lost(now_us) }

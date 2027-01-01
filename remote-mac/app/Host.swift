@@ -335,18 +335,12 @@ final class Host {
     private var tracker = rd_Tracker()
     private var lastShape = Data(), pointerTicks = 0, pointerBusy = 0
     private var encoder = Encoder()
-    private var pacer = rd_Pacer()
-    /// When each frame that is not acknowledged yet was sent.
-    private var sentAt: [UInt32: UInt64] = [:]
+    /// Decides what is encoded and sent, and when.
+    private var sender = rd_Sender()
     private let input: InputPlayer
-    private var waiting: (CVPixelBuffer, UInt64)?
-    /// The newest picture, to send again when the screen is still and one got lost.
-    private var latest: CVPixelBuffer?
-    private var lastTime: UInt64 = 0
-    /// How often the newest picture was sent again to make it sharper, and since when.
-    private var repeats = 0, softSince: UInt64?
+    /// The newest picture, and its time. It is sent again when the screen is still and one got lost.
+    private var latest: (picture: CVPixelBuffer, time: UInt64)?
     private var loggedUs: UInt64 = 0
-    private var needKey = true
     /// Encodes of an old viewer must not count for a new one.
     private var generation = 0
     private(set) var latencies: [UInt32] = []
@@ -410,11 +404,10 @@ final class Host {
         leaving = false; coverFailed = false; unlocked = .open
         coverWait?.cancel(); coverWait = nil
         extraWait?.cancel(); extraWait = nil; extraFailed = false
-        needKey = true
         udpPath = nil; videoChannel = nil; lossTimer?.cancel(); lossTimer = nil; endNote = nil
         viewerDrags = false; dragLooks = 0; dragList = nil
-        waiting = nil; latest = nil; repeats = 0; softSince = nil; loggedUs = 0
-        rd_pacer_start(options.bitrate, &pacer); sentAt = [:]
+        latest = nil; loggedUs = 0
+        rd_sender_start(options.bitrate, &sender)
         p.onMessage = { [weak self] h, body in self?.handle(h, body) }
         p.onClose = { [weak self, weak p] _ in if let self, let p, self.peer === p { self.end() } }
         onViewer(name)
@@ -450,7 +443,7 @@ final class Host {
     private func pauseSource() {
         source?.onFrame = nil; source?.onStop = nil
         source?.stop(); source = nil
-        waiting = nil; latest = nil
+        latest = nil; rd_sender_forget(&sender)
     }
 
     private func end() {
@@ -464,7 +457,7 @@ final class Host {
         source?.stop(); source = nil
         pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
         encoder.stop()
-        waiting = nil; latest = nil
+        latest = nil; rd_sender_forget(&sender)
         drops = []; dragLooks = 0; dragList = nil; press += 1
         if waitingInput != nil { waitingInput = [] }
         input.releaseAll()
@@ -702,12 +695,11 @@ final class Host {
         rd_alive_heard(&alive, nowUs())
         switch Int(h.kind) {
         case Int(MSG_ACK):
-            let old = pacer.bitrate, now = nowUs()
-            guard let sent = sentAt[h.id], h.time_us <= now, rd_pacer_ack(&pacer, h.id, sent, now) == 1 else { return }
-            sentAt = sentAt.filter { $0.key > h.id }
+            let now = nowUs(), r = rd_sender_ack(&sender, h.id, h.time_us, now)
+            guard r & 1 != 0 else { return }
             latencies.append(UInt32(clamping: now - h.time_us))
             if latencies.count > 20_000 { latencies.removeFirst(10_000) }
-            if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate); logRate(now) }
+            if r & 2 != 0 { encoder.setBitrate(sender.pacer.bitrate); logRate(now) }
             pump()
         case Int(MSG_EVENT):
             guard options.allowControl else { return }
@@ -727,7 +719,7 @@ final class Host {
         case Int(MSG_FINGERPRINT): checkFingerprints(body)
         case Int(MSG_KEY_REQUEST):
             keyRequests += 1
-            needKey = true
+            rd_sender_want_key(&sender)
             sendAgain()
         default: break
         }
@@ -736,65 +728,57 @@ final class Host {
     /// Keeps only the newest picture. An older one that could not be sent yet is replaced.
     private func offer(_ b: CVPixelBuffer, _ t: UInt64) {
         countLost()
-        if waiting != nil { skipped += 1 }
-        waiting = (b, t)
-        latest = b
-        repeats = 0; softSince = nil
+        if rd_sender_picture(&sender) == 1 { skipped += 1 }
+        latest = (b, t)
         pump()
     }
 
     /// A still screen gives no new picture, so a lost one would never be replaced.
     private func sendAgain() {
-        if waiting == nil, let latest { waiting = (latest, nowUs()) }
+        if rd_sender_again(&sender) == 1 { latest?.time = nowUs() }
         pump()
     }
-    /// After a pause, so that an encoder that keeps failing does not keep the processor busy.
-    private func sendAgainSoon() {
+    private func sendAgain(after us: UInt64) {
         let g = generation
-        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in if let self, self.generation == g { self.sendAgain() } }
+        queue.asyncAfter(deadline: .now() + .microseconds(Int(us))) { [weak self] in if let self, self.generation == g { self.sendAgain() } }
     }
 
     private func pump() {
-        guard let (b, captured) = waiting, peer != nil else { return }
-        let old = (encoder.width, encoder.height)
+        guard let (b, captured) = latest, peer != nil else { return }
         let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b)
-        guard rd_pacer_begin(&pacer) == 1 else { return }
-        waiting = nil
-        guard encoder.prepare(width: w, height: h, bitrate: pacer.bitrate) else {
-            _ = rd_pacer_finish(&pacer, 1)
+        var e = rd_Encode()
+        guard rd_sender_begin(&sender, captured, UInt32(w), UInt32(h), &e) == 1 else { return }
+        guard encoder.prepare(width: w, height: h, bitrate: sender.pacer.bitrate) else {
+            _ = placed(0)
             onStatus("The video encoder could not start")
             peer?.close("")
             return
         }
-        if old != (w, h) { needKey = true }
-        // The encoder needs rising times, and a picture sent again has a newer time than its capture.
-        let t = max(captured, lastTime + 1)
-        lastTime = t
-        let key = needKey, g = generation
-        needKey = false
-        encoder.encode(b, time: t, key: key) { [weak self] sample in
+        let t = e.time_us, g = generation
+        encoder.encode(b, time: t, key: e.key != 0) { [weak self] sample in
             guard let self else { return }
-            self.queue.async { if self.generation == g { self.encoded(sample, time: t, wasKey: key) } }
+            self.queue.async { if self.generation == g { self.encoded(sample, time: t) } }
         }
     }
 
-    private func encoded(_ sample: CMSampleBuffer?, time: UInt64, wasKey: Bool) {
-        guard let sample, let block = sample.dataBuffer, let peer else {
-            _ = rd_pacer_finish(&pacer, 1)
-            if wasKey { needKey = true }
-            return sendAgainSoon()
-        }
+    /// Tells the core how encoding ended: 0 without a frame, 1 with a good one, 2 with one that cannot be read.
+    private func placed(_ result: UInt32, sync: Bool = false, count: Int = 0) -> rd_Placed {
+        var p = rd_Placed()
+        rd_sender_encoded(&sender, result, sync ? 1 : 0, UInt64(count), videoChannel != nil ? 1 : 0, nowUs(), &p)
+        return p
+    }
+
+    private func encoded(_ sample: CMSampleBuffer?, time: UInt64) {
+        guard let sample, let block = sample.dataBuffer, let peer else { return sendAgain(after: placed(0).again_us) }
         let notSync = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
         if !notSync, let f = sample.formatDescription { peer.send(kind: MSG_CONFIG, body: Self.parameterSets(f)) }
         var data = Data(count: block.dataLength)
         let copied = data.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: block.dataLength, destination: $0.baseAddress!) }
-        let id = rd_pacer_finish(&pacer, copied == noErr ? 0 : 1)
-        guard id != 0 else { needKey = true; return sendAgainSoon() }
+        let p = placed(copied == noErr ? 1 : 2, sync: !notSync, count: data.count)
+        guard p.lane != 0 else { return sendAgain(after: p.again_us) }
         frames += 1
-        sentAt[id] = nowUs()
-        // Keyframes, with their CONFIG, and big frames stay reliable and in order on `control`.
-        if let v = videoChannel, notSync, data.count <= Self.videoMax {
-            var h = rd_Header(kind: UInt32(MSG_FRAME), flags: 0, len: UInt32(data.count), id: id, time_us: time)
+        if p.lane == 2, let v = videoChannel {
+            var h = rd_Header(kind: UInt32(MSG_FRAME), flags: 0, len: UInt32(data.count), id: p.id, time_us: time)
             var m = Data(count: 24)
             _ = m.withUnsafeMutableBytes { rd_put_header(&h, $0.bindMemory(to: UInt8.self).baseAddress, 24) }
             m.append(data)
@@ -802,38 +786,28 @@ final class Host {
             if v.sendVideo(m) { udpFrames += 1 } else { skipped += 1 }
         } else {
             controlFrames += 1
-            rd_pacer_reliable(&pacer, id)
-            peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: id, time: time, body: data)
+            peer.send(kind: MSG_FRAME, flags: notSync ? 0 : 1, id: p.id, time: time, body: data)
         }
         sharpen(Encoder.lumaError(sample))
         pump()
     }
 
-    // Sharp text on a still screen
-
-    /// A page of text looks sharp below this (45 dB).
-    private static let sharpError = 2.0
-    /// About three seconds, for a picture that never gets there.
-    private static let maxRepeats = 90
     private static let log = Logger(subsystem: "com.nubosoftware.dock", category: "video")
 
-    /// At a low bit rate the first picture after a large change, such as another tab, is soft. Each frame after it adds
-    /// detail, but a still screen gives none, so the same picture is sent again until it is sharp. The pacer counts these
-    /// like any other frame, and a new picture takes their place.
+    /// Sends the same picture again while it is soft and the screen is still. The core says how long.
     private func sharpen(_ error: Double?) {
-        guard let error, error > Self.sharpError, repeats < Self.maxRepeats else {
-            if let since = softSince {
-                Self.log.notice("still picture: error \(error ?? -1, format: .fixed(precision: 1)) after \((nowUs() - since) / 1000) ms, sent again \(self.repeats) times, \(self.pacer.bitrate / 1000) kbit/s")
-                softSince = nil
-            }
+        let since = sender.soft_since_us, now = nowUs()
+        let hundredths = error.flatMap { $0.isFinite ? UInt32(min(max(($0 * 100).rounded(.up), 0), 4e9)) : nil } ?? .max
+        let wait = rd_sender_sharpness(&sender, hundredths, now)
+        guard wait > 0 else {
+            if since > 0 { Self.log.notice("still picture: error \(error ?? -1, format: .fixed(precision: 1)) after \((now - since) / 1000) ms, sent again \(self.sender.repeats) times, \(self.sender.pacer.bitrate / 1000) kbit/s") }
             return
         }
-        if softSince == nil { softSince = nowUs() }
-        let g = generation, shown = latest
-        queue.asyncAfter(deadline: .now() + .milliseconds(33)) { [weak self] in
-            guard let self, self.generation == g, self.waiting == nil, self.latest === shown else { return }
-            self.repeats += 1
-            self.sendAgain()
+        let g = generation, serial = sender.serial
+        queue.asyncAfter(deadline: .now() + .microseconds(Int(wait))) { [weak self] in
+            guard let self, self.generation == g, rd_sender_sharper(&self.sender, serial) == 1 else { return }
+            self.latest?.time = nowUs()
+            self.pump()
         }
     }
 
@@ -841,7 +815,7 @@ final class Host {
     private func logRate(_ now: UInt64) {
         guard now - loggedUs >= 1_000_000 else { return }
         loggedUs = now
-        Self.log.notice("bit rate \(self.pacer.bitrate / 1000) kbit/s, acknowledged after \(self.pacer.smooth_us / 1000) ms, best \(self.pacer.best_us / 1000) ms")
+        Self.log.notice("bit rate \(self.sender.pacer.bitrate / 1000) kbit/s, acknowledged after \(self.sender.pacer.smooth_us / 1000) ms, best \(self.sender.pacer.best_us / 1000) ms")
     }
 
     /// The decoder's setup data: each HEVC parameter set after its length in two bytes.
@@ -860,7 +834,6 @@ final class Host {
 
     // Video over UDP
 
-    private static let videoMax = 65_536
     /// Only for tests: the host reports a wrong fingerprint for the viewer, or none at all, as an older version would.
     static var testForgesFingerprint = false, testSendsNoFingerprint = false
 
@@ -891,15 +864,15 @@ final class Host {
 
     private func countLost() {
         guard videoChannel != nil else { return }
-        let old = pacer.bitrate, now = nowUs()
-        guard rd_pacer_lost(&pacer, now) > 0 else { return }
-        if pacer.bitrate != old { encoder.setBitrate(pacer.bitrate); logRate(now) }
+        let now = nowUs(), r = rd_sender_lost(&sender, now)
+        guard r & 1 != 0 else { return }
+        if r & 2 != 0 { encoder.setBitrate(sender.pacer.bitrate); logRate(now) }
         pump()
     }
 
     func videoCounts() -> (udp: Int, control: Int, keyRequests: Int) { queue.sync { (udpFrames, controlFrames, keyRequests) } }
 
     func snapshot() -> (frames: Int, skipped: Int, bitrate: UInt32, inputs: Int, bytes: Int, encoder: String, latencies: [UInt32]) {
-        queue.sync { (frames, skipped, pacer.bitrate, input.count, peer?.bytesSent ?? 0, encoder.name, latencies) }
+        queue.sync { (frames, skipped, sender.pacer.bitrate, input.count, peer?.bytesSent ?? 0, encoder.name, latencies) }
     }
 }
