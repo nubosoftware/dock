@@ -111,20 +111,20 @@ pub fn pacer_reliable(mut p: rd.Pacer, id: u32) { p.reliable(id) }
 @export("rd_pacer_lost")
 pub fn pacer_lost(mut p: rd.Pacer, now_us: u64) -> u32 { p.lost(now_us) }
 
-@export("rd_gap_start")
-pub fn gap_start(mut g: rd.Gap) { g = rd.Gap.start() }
-
-@export("rd_gap_frame")
-pub fn gap_frame(mut g: rd.Gap, id: u32, key: u32) -> u32 { g.frame(id, key != 0) }
-
-@export("rd_gap_keyframe_overdue")
-pub fn gap_keyframe_overdue(g: rd.Gap, now_us: u64) -> u32 { flag(g.keyframe_overdue(now_us)) }
-
-@export("rd_gap_asked")
-pub fn gap_asked(mut g: rd.Gap, now_us: u64) { g.asked(now_us) }
-
 @export("rd_ping_flags")
 pub fn ping_flags(s: rd.PingState) -> u32 { rd.ping_flags(s) }
 
 @export("rd_ping_state")
 pub fn ping_state(flags: u32, mut s: rd.PingState) { rd.ping_state(flags, mut s) }
+
+@export("rd_order_start")
+pub fn order_start(mut o: rd.Order) { o = rd.Order.start() }
+
+@export("rd_order_frame")
+pub fn order_frame(mut o: rd.Order, id: u32, key: u32, on_video: u32, now_us: u64) -> u32 { flag(o.frame(id, key != 0, on_video != 0, now_us)) }
+
+@export("rd_order_tick")
+pub fn order_tick(mut o: rd.Order, now_us: u64) { o.tick(now_us) }
+
+@export("rd_order_next")
+pub fn order_next(mut o: rd.Order, now_us: u64, mut s: rd.Step) -> u32 { flag(o.next(now_us, mut s)) }

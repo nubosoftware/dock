@@ -1,0 +1,131 @@
+/// Which frame is next on the viewer, when frames come over two channels. Deltas on `video` may be lost, late or out of
+/// order. Keyframes and large frames come on `control`, which is slower and loses nothing. The caller keeps the frames and
+/// does the steps; this only knows their ids.
+namespace rd
+
+/// Decode this frame.
+pub const ORDER_DECODE: u32 = 1
+/// Acknowledge it and forget it. The host counts every frame.
+pub const ORDER_DROP: u32 = 2
+/// Acknowledge it now and keep it.
+pub const ORDER_ACK: u32 = 3
+/// Send KEY_REQUEST. The id is 0.
+pub const ORDER_ASK: u32 = 4
+
+@repr(C) @derive(Copy)
+pub struct Step {
+    pub what: u32
+    pub id: u32
+}
+
+/// A frame that came before the ones it builds on.
+@repr(C) @derive(Copy)
+pub struct Early {
+    pub id: u32
+    pub key: u32
+    pub at_us: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct Order {
+    pub gap: Gap
+    pub early: [Early; 32]
+    /// Steps that were decided and not taken yet.
+    pub steps: [Step; 8]
+    pub waiting: u32
+    pub decided: u32
+}
+
+/// Only a few wait: past that, the missing one is lost anyway. The pacer lets few frames go unacknowledged.
+priv const MAX_EARLY: u32 = 30
+/// A large frame before this one may still come on `control`. After this long it is a gap.
+priv const EARLY_US: u64 = 50_000
+/// One call decides this many steps at most.
+priv const ROOM: u32 = 4
+
+pub fn Order.start() -> Order {
+    Order { gap: Gap.start(), early: [Early { id: 0, key: 0, at_us: 0 }; 32], steps: [Step { what: 0, id: 0 }; 8], waiting: 0, decided: 0 }
+}
+
+/// A frame came. Take the steps afterwards, before the next one. False when it waits here already: acknowledge this copy and
+/// ignore it.
+pub fn Order.frame(mut o: Order, id: u32, key: bool, on_video: bool, now_us: u64) -> bool {
+    if o.decided + ROOM > 8 { return false }
+    for i in 0..o.waiting.to_u64() { if o.early[i].id == id { return false } }
+    let skips = id > o.gap.last && (o.gap.waiting != 0 || id - o.gap.last > 1)
+    if !on_video || !skips {
+        o.pass(id, key, now_us)
+        return true
+    }
+    o.early[o.waiting.to_u64()] = Early { id: id, key: if key { 1 } else { 0 }, at_us: now_us }
+    o.waiting += 1
+    if o.waiting > MAX_EARLY { o.pass_oldest(now_us) }
+    if o.gap.waiting != 0 {
+        // Without this, it would hold back the host's pacer, and with it the keyframe. A second acknowledgement after
+        // decoding is ignored.
+        o.add(ORDER_ACK, id)
+        o.ask(now_us)
+    }
+    true
+}
+
+/// Call this every 20 ms.
+pub fn Order.tick(mut o: Order, now_us: u64) {
+    if o.decided + ROOM > 8 { return }
+    if o.gap.waiting == 0 && o.waiting > 0 && now_us >= o.early[o.oldest()].at_us + EARLY_US { o.pass_oldest(now_us) }
+    // The request or the keyframe was probably lost.
+    if o.gap.keyframe_overdue(now_us) {
+        o.gap.asked(now_us)
+        o.add(ORDER_ASK, 0)
+    }
+}
+
+/// Writes the next step to `s`. Call it until it is false.
+pub fn Order.next(mut o: Order, now_us: u64, mut s: Step) -> bool {
+    if o.decided == 0 && o.gap.waiting == 0 && o.waiting > 0 {
+        // Frames that waited, as soon as they are next in line.
+        let id = o.early[o.oldest()].id
+        if id <= o.gap.last || id - o.gap.last == 1 { o.pass_oldest(now_us) }
+    }
+    if o.decided == 0 { return false }
+    s = o.steps[0]
+    o.decided -= 1
+    for i in 0..o.decided.to_u64() { o.steps[i] = o.steps[i + 1] }
+    true
+}
+
+/// The place of the lowest id. Only when one waits.
+priv fn Order.oldest(o: Order) -> u64 {
+    let best: u64 = 0
+    for i in 1..o.waiting.to_u64() { if o.early[i].id < o.early[best].id { best = i } }
+    best
+}
+
+priv fn Order.pass_oldest(mut o: Order, now_us: u64) {
+    let i = o.oldest()
+    let e = o.early[i]
+    o.waiting -= 1
+    o.early[i] = o.early[o.waiting.to_u64()]
+    o.pass(e.id, e.key != 0, now_us)
+}
+
+priv fn Order.pass(mut o: Order, id: u32, key: bool, now_us: u64) {
+    if o.gap.frame(id, key) == 0 {
+        o.add(ORDER_DECODE, id)
+        return
+    }
+    o.add(ORDER_DROP, id)
+    o.ask(now_us)
+}
+
+/// After a gap, or after a first frame that is no keyframe.
+priv fn Order.ask(mut o: Order, now_us: u64) {
+    if o.gap.waiting == 0 || o.gap.asking != 0 { return }
+    o.gap.asked(now_us)
+    o.add(ORDER_ASK, 0)
+}
+
+priv fn Order.add(mut o: Order, what: u32, id: u32) {
+    o.steps[o.decided.to_u64()] = Step { what: what, id: id }
+    o.decided += 1
+}
