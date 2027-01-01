@@ -11,7 +11,11 @@
 
 Sign in with the same Google or Microsoft account on each Mac, turn on a switch on the Mac you want to reach, and click **Connect** on the other one. There are no codes to type and no ports to open on your Macs.
 
-**[Download Nubo Dock for Mac](https://github.com/nubosoftware/dock/releases/latest)**. It is ready to use with our [community server](#the-community-server), which is currently free for personal use.
+```sh
+brew install --cask nubosoftware/tap/nubo-dock
+```
+
+Or **[download Nubo Dock for Mac](https://github.com/nubosoftware/dock/releases/latest)**. It is ready to use with our [community server](#the-community-server), which is currently free for personal use.
 
 > **Prototype.** It works, but it has had no outside security review. See [Limits](#limits).
 
@@ -71,8 +75,8 @@ A hacked server could still show a false Mac under a name you know, and hope tha
 
 You need two Macs with Apple silicon and macOS 15 or newer.
 
-1. Download `Nubo-Dock.dmg` from the [latest release](https://github.com/nubosoftware/dock/releases/latest) on both Macs, open it, and drag **Nubo Dock** to **Applications**. Open it from there. The app is signed and notarized by Nubo.
-2. Open it on both Macs and sign in with the same Google or Microsoft account.
+1. On both Macs, run `brew install --cask nubosoftware/tap/nubo-dock`. Without Homebrew, download `Nubo-Dock.dmg` from the [latest release](https://github.com/nubosoftware/dock/releases/latest), open it, and drag **Nubo Dock** to **Applications**. The app is signed and notarized by Nubo.
+2. Open it from **Applications** on both Macs and sign in with the same Google or Microsoft account.
 3. On the Mac you want to control, allow **Screen & System Audio Recording** and **Accessibility** when it asks, and turn on **Can control this Mac** next to the other Mac.
 4. On the other Mac, click **Connect**. It needs **Accessibility** too, if you want shortcuts such as Command-Tab to go to the remote Mac.
 
