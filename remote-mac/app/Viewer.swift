@@ -225,13 +225,15 @@ final class Viewer {
         case Int(MSG_FILE_GET): clipboard?.asked(h, body)
         case Int(MSG_FILE_PART): clipboard?.part(h, body)
         case Int(MSG_PING):
-            hostDrags = h.flags & UInt32(PING_DRAGS) != 0
+            var p = rd_PingState()
+            rd_ping_state(h.flags, &p)
+            hostDrags = p.drags != 0
             // A failure is told once, right after it was asked for.
-            let s = CoverState(can: h.flags & UInt32(PING_COVERS) != 0, on: h.flags & UInt32(PING_COVERED) != 0, failed: h.flags & UInt32(PING_COVER_FAILED) != 0)
+            let s = CoverState(can: p.covers != 0, on: p.covered != 0, failed: p.cover_failed != 0)
             if s != coverState { coverState = s; onCover(s) }
-            let l = LockState(can: h.flags & UInt32(PING_UNLOCKS) != 0, locked: h.flags & UInt32(PING_LOCKED) != 0, wrong: h.flags & UInt32(PING_WRONG) != 0, untyped: h.flags & UInt32(PING_UNTYPED) != 0)
+            let l = LockState(can: p.unlocks != 0, locked: p.locked != 0, wrong: p.wrong != 0, untyped: p.untyped != 0)
             if l != lockState { lockState = l; onLock(l) }
-            let v = ScreenState(can: h.flags & UInt32(PING_SCREENS) != 0, on: h.flags & UInt32(PING_VIRTUAL) != 0, failed: h.flags & UInt32(PING_VIRTUAL_FAILED) != 0)
+            let v = ScreenState(can: p.screens != 0, on: p.screen_on != 0, failed: p.screen_failed != 0)
             if v != screenState { screenState = v; onScreen(v) }
         case Int(MSG_SHAPE): if let (image, s) = readShape(body) { onShape(image, s) }
         default: break

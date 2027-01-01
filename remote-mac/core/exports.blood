@@ -122,3 +122,9 @@ pub fn gap_keyframe_overdue(g: rd.Gap, now_us: u64) -> u32 { flag(g.keyframe_ove
 
 @export("rd_gap_asked")
 pub fn gap_asked(mut g: rd.Gap, now_us: u64) { g.asked(now_us) }
+
+@export("rd_ping_flags")
+pub fn ping_flags(s: rd.PingState) -> u32 { rd.ping_flags(s) }
+
+@export("rd_ping_state")
+pub fn ping_state(flags: u32, mut s: rd.PingState) { rd.ping_state(flags, mut s) }

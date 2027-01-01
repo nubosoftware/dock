@@ -571,16 +571,12 @@ final class Host {
     func lockIfCovered() { if queue.sync(execute: { covered }) { _ = ScreenLock.lock() } }
 
     private func ping() {
-        var f = clipboard != nil ? PING_DRAGS : 0
-        if options.allowControl { f |= PING_COVERS }
-        if covered { f |= PING_COVERED }
-        if coverFailed { f |= PING_COVER_FAILED }
-        if options.allowControl && options.makeScreen != nil { f |= PING_SCREENS | (extraOn ? PING_VIRTUAL : 0) | (extraFailed ? PING_VIRTUAL_FAILED : 0) }
-        if options.allowControl {
-            f |= PING_UNLOCKS
-            if options.opener.isLocked { f |= PING_LOCKED | (unlocked == .wrong ? PING_WRONG : unlocked == .untyped ? PING_UNTYPED : 0) }
-        }
-        peer?.send(kind: MSG_PING, flags: UInt32(f))
+        func n(_ b: Bool) -> UInt32 { b ? 1 : 0 }
+        let may = options.allowControl
+        var s = rd_PingState(drags: n(clipboard != nil), covers: n(may), covered: n(covered), cover_failed: n(coverFailed),
+                             unlocks: n(may), locked: n(may && options.opener.isLocked), wrong: n(unlocked == .wrong), untyped: n(unlocked == .untyped),
+                             screens: n(may && options.makeScreen != nil), screen_on: n(extraOn), screen_failed: n(extraFailed))
+        peer?.send(kind: MSG_PING, flags: rd_ping_flags(&s))
     }
 
     private func startClipboard(_ p: Peer) {
