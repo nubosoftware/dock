@@ -195,6 +195,13 @@ test "an acknowledgement counts once, and only for a frame that was sent" {
     assert s.pacer.best_us == 1_000
 }
 
+test "each frame keeps its own sending time" {
+    let s = Sender.start(20_000_000)
+    for now_us in [1_000u64, 11_000, 21_000] { assert send_one(mut s, now_us) != 0 }
+    assert s.ack(1, 1_000, 22_000) == 1
+    assert s.pacer.best_us == 21_000
+}
+
 test "an acknowledgement after the frame counted as lost changes nothing" {
     let s = Sender.start(20_000_000)
     let e = no_encode()

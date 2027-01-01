@@ -39,6 +39,12 @@ test "a frame that came early waits for the one before it" {
     assert gives(mut o, 0, [ORDER_DECODE, 2, ORDER_DECODE, 3])
 }
 
+test "frames that came in reverse are decoded in order" {
+    let o = running()
+    for id in [4u32, 3, 2] { assert o.frame(id, false, true, 0) }
+    assert gives(mut o, 0, [ORDER_DECODE, 2, ORDER_DECODE, 3, ORDER_DECODE, 4])
+}
+
 test "after 50 ms the missing frame counts as lost" {
     let o = running()
     assert o.frame(3, false, true, 0)
