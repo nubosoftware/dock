@@ -7,6 +7,7 @@
   <img src="https://img.shields.io/badge/macOS-15%2B-black?logo=apple" alt="macOS 15 or newer">
   <img src="https://img.shields.io/badge/Apple%20silicon-required-black" alt="Apple silicon required">
 </p>
+<p align="center"><img src="branding/demo.webp" width="100%" alt="A demo in 32 seconds: a click on Connect opens the screen of another Mac in a window. A coding agent works there in a terminal, a web page is scrolled, and the window is closed again."></p>
 
 Sign in with the same Google or Microsoft account on each Mac, turn on a switch on the Mac you want to reach, and click **Connect** on the other one. There are no codes to type and no ports to open on your Macs.
 
@@ -149,7 +150,7 @@ The app is Swift, with a small core in [Blood](https://github.com/anomalyco/bloo
 | [`backend/`](backend/README.md) | The server and the relay, in TypeScript on Node.js |
 | [`backend/PROTOCOL.md`](backend/PROTOCOL.md) | What the app and the server agree on |
 | `tilediff/` | A measurement of finding changed parts of the screen, in Blood and C |
-| `branding/` | The icon. `make-icon.sh` makes the app's icon from `icon.svg` |
+| `branding/` | The icon and the demo. `make-icon.sh` makes the app's icon from `icon.svg` |
 
 ## Contributing
 
