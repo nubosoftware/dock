@@ -106,7 +106,7 @@ The app from our releases signs in to `https://dock.nubo.co:9743`. Nubo runs thi
 
 - the ID that Google or Microsoft gives your account. Your email address is used to sign you in and shown in the app, but it is not stored.
 - your Macs: name, public key, when each was last online, and which one may control which
-- a log of sign-ins and connections, for 90 days
+- a log of sign-ins and connections, for 90 days. From it we count the connections of each day. We keep that total for longer, and it says nothing about you or your Macs.
 
 While your Macs are online, it also passes their network addresses between them, so that they can connect directly. If you remove a Mac from your account, the server stops accepting it but keeps its record. There is no button to delete an account yet. To have yours deleted, write to privacy@nubosoftware.com and include the short key of one of your Macs, which **Advanced** shows. We need it to find your account, because we do not store your email address.
 
