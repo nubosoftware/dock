@@ -129,6 +129,14 @@ test "a description keeps its IPv4 candidates only" {
         [b"v=0\r\na=fingerprint:sha-256 ", HEX, b"\r\na=candidate:1 1 UDP 1 192.168.1.20 5 typ host\r\na=end\r\n"])
 }
 
+test "a candidate that libdatachannel would split at other places is none" {
+    assert candidate(b"a=candidate:2 1 UDP 1\t::1\t5\ttyp\thost 192.168.1.20 x y z") == 0
+    assert candidate(b"a=candidate:1 1 UDP 1\0 192.168.1.20 5 typ host") == 0
+    assert becomes(
+        [b"a=fingerprint:sha-256 ", HEX, b"\r\na=candidate:2 1 UDP 1\t::1\t5\ttyp\thost 192.168.1.20 x y z\r\na=end"],
+        [b"a=fingerprint:sha-256 ", HEX, b"\r\na=end"])
+}
+
 test "the lines of a description all end the same way" {
     assert becomes([b"v=0\na=fingerprint:sha-256 ", HEX, b"\ra=x\r\n\r\na=y"], [b"v=0\r\na=fingerprint:sha-256 ", HEX, b"\r\na=x\r\n\r\na=y"])
 }

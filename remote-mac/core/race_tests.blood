@@ -192,6 +192,24 @@ test "a refusal waits for direct" {
     assert does(mut q, [RACE_END, WHY_RELAY])
 }
 
+test "a direct try without an answer is closed before a refusal is told" {
+    let r = offered()
+    r.refused(false, 0)
+    let _ = does(mut r, [RACE_DROP_UDP, 0])
+    r.tick(3 * SEC)
+    assert does(mut r, [RACE_CLOSE, DIRECT, RACE_END, WHY_RELAY])
+}
+
+test "closing the window between two tries ends the wait" {
+    let r = connected()
+    r.closed(DIRECT, true, 0)
+    let _ = does(mut r, [RACE_LOST, WHY_VIEWER])
+    r.cancel()
+    assert does(mut r, [RACE_END, WHY_USER]) && r.due() == 0
+    r.tick(99 * SEC)
+    assert rests(mut r)
+}
+
 test "a refusal while the relay is joined ends it" {
     let r = joining()
     r.refused(false, 0)
@@ -236,7 +254,7 @@ test "a lost session is not made again when the other Mac does not want it" {
     let _ = does(mut q, [RACE_LOST, WHY_VIEWER, RACE_BEGIN, 0])
     q.begin(false, true, 99 * SEC, 0)
     q.refused(true, 99 * SEC)
-    assert does(mut q, [RACE_END, WHY_RELAY])
+    assert does(mut q, [RACE_CONNECT, 1, RACE_END, WHY_RELAY])
 }
 
 test "waits grow to ten seconds, and start again after a session that lasted" {

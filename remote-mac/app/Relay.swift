@@ -354,8 +354,8 @@ final class Connector {
         p.signal(d)
     }
 
-    /// After each event: does what was decided, and comes back when the time matters. A step may cause the next event, or the
-    /// user may close the window in one of the callbacks; then the steps of that come first.
+    /// After each event: does what was decided, and comes back when the time matters. A step may cause the next event, whose
+    /// steps then follow. If the window is closed in one of the callbacks, the steps that are left are dropped.
     private func run() {
         var s = rd_Step()
         while rd_race_next(&race, &s) == 1 { act(Int(s.what), s.id) }
@@ -420,6 +420,7 @@ final class Connector {
         let v = Viewer()
         viewers[r] = v
         prepare(v)
+        guard viewers[r] === v else { return }
         v.onConnected = { [weak self] in DispatchQueue.main.async {
             guard let self, self.viewers[r] === v else { return }
             rd_race_connected(&self.race, r.number, nowUs())
@@ -491,6 +492,7 @@ final class Connector {
 
     private func join(_ relay: (endpoint: NWEndpoint, tls: Bool, ticket: Data)) {
         onStatus("Connecting to \(device.name) through the relay…")
+        guard seat != nil else { return }
         let b = RelayBridge(relay)
         bridge = b
         b.onEnd = { [weak self] why in DispatchQueue.main.async { if let self, let why, self.bridge === b { self.refused(why, joining: true) } } }

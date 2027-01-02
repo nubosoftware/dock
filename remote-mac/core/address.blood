@@ -107,7 +107,9 @@ priv fn starts(src: [u8], at: u64, text: [u8], any_case: bool) -> bool {
 }
 
 /// One ICE candidate, as libdatachannel writes it. 0: it is none. 1: its address is IPv4. 2: it is something else.
+/// libdatachannel also splits at a tab, and ends the text at a zero, so neither may be in it.
 pub fn candidate(src: [u8]) -> u32 {
+    for c in src { if c < SPACE || c > 126 { return 0 } }
     let start: u64 = if starts(src, 0, b"a=", false) { 2 } else { 0 }
     if !starts(src, start, b"candidate:", false) { return 0 }
     let fields: u32 = 0

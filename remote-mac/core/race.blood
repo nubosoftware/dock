@@ -215,8 +215,12 @@ pub fn Race.due(r: Race) -> u64 {
     first
 }
 
-/// The user closed the window.
-pub fn Race.cancel(mut r: Race) { if r.phase != OVER { r.end(WHY_USER) } }
+/// The user closed the window. Steps that were not taken yet are not needed.
+pub fn Race.cancel(mut r: Race) {
+    if r.phase == OVER { return }
+    r.decided = 0
+    r.end(WHY_USER)
+}
 
 /// Writes the next step to `s`. After each event, call it until it is false.
 pub fn Race.next(mut r: Race, mut s: Step) -> bool {
@@ -292,10 +296,9 @@ priv fn Race.end(mut r: Race, why: u32) {
     r.add(RACE_END, why)
 }
 
-/// Nothing is open any more, and steps that were not taken yet are not needed.
+/// Nothing is open any more.
 priv fn Race.clear(mut r: Race) {
     r.phase = IDLE
-    r.decided = 0
     r.trying = 0
     r.route = 0
     r.udp = 0
