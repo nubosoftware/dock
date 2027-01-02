@@ -67,6 +67,33 @@ func ask(_ id: UInt32, _ i: UInt32, _ n: UInt32, _ o: UInt64) -> UInt32? { got =
 ok(ask(7, 0, 1000, 0) == 0 && got[0].count == 1016, "a listed file is given"); ok([ask(8, 0, 10, 0), ask(7, 1, 10, 0), ask(7, 0, 1001, 0), ask(7, 0, 10, 1000), ask(7, 0, 0, 0), ask(7, 0, 10, .max), ask(7, 0, .max, 0)].allSatisfy { $0 == 1 }, "another list, another entry and places outside the file are refused")
 try fm.removeItem(at: secret); try fm.createSymbolicLink(at: secret, withDestinationURL: URL(fileURLWithPath: "/etc/hosts")); q.sync { src.offer(9, one.list, one.places) }; ok(ask(9, 0, 10, 0) == 1, "a file replaced by a link is refused")
 
+print("--- lists without end")
+do {
+    let q = DispatchQueue(label: "flood"), board = NSPasteboard(name: .init("com.nubosoftware.dock.test.ff.\(getpid())")); var acks = 0, pieces = 0, next: UInt32 = 0
+    let c = Clipboard(queue: q, board: board) { kind, _, _, _ in if kind == Int(MSG_CLIP_ACK) { acks += 1 } }
+    /// A list from the other Mac, which waits for no answer. On `q`.
+    func comes(_ list: Data, dragged: Bool) {
+        var d = Data(), at = 0
+        if dragged { d.put(UInt32(7)); d.put(UInt32(0)) }
+        d.put(UInt32(5)); d.put(UInt32(list.count)); d += list; next += 1
+        while at < d.count { let n = min(32_768, d.count - at); c.receive(rd_Header(kind: UInt32(MSG_CLIP), flags: (at == 0 ? 1 : 0) | (at + n == d.count ? 2 : 0), len: UInt32(n), id: next, time_us: 0), d.subdata(in: at..<at + n)); at += n; pieces += 1 }
+    }
+    final class Seen { weak var f: FileFetch?; init(_ f: FileFetch) { self.f = f } }
+    var drags: [Seen] = []; c.onDrag = { drags.append(Seen($0)) }
+    let small = entry(1, "a", 30_000_000)
+    q.sync { for _ in 0..<50 { comes(small, dragged: true) } }; pause(0.1)
+    ok(drags.count == 50 && drags.filter { $0.f != nil }.count == 1 && drags.last?.f?.state == .promised, "of 50 lists of dragged files only the newest is kept: \(drags.filter { $0.f != nil }.count)")
+    let mine = drags.last?.f; mine?.take(); q.sync { for _ in 0..<50 { comes(small, dragged: true) } }; pause(0.1)
+    ok(mine?.state == .promised && drags.filter { $0.f != nil }.count == 2, "one that the user took to this Mac goes on")
+    // This thread is busy all the time, as in a long paste.
+    let long = (0..<10_000).reduce(into: entry(2, "folder")) { $0 += entry(1, "folder/a name that is not very short \($1)", 30_000_000) }
+    func used() -> Int { mstats().bytes_used }
+    let before = used(); q.sync { comes(long, dragged: false) }; let one = used() - before; q.sync { for _ in 0..<40 { comes(long, dragged: false) } }; let all = used() - before
+    ok(one > 1_000_000 && all < 3 * one, "of 41 copied lists only the newest is kept while the main thread is busy: \(all / 1000) kB, \(one / 1000) kB for one")
+    wait(3) { q.sync { acks == pieces } && offered(board) == ["folder"] }; ok(q.sync { acks == pieces } && offered(board) == ["folder"], "every piece is answered, and the newest is on the clipboard")
+    q.sync { c.stopFiles("") }; pause(0.1); board.releaseGlobally()
+}
+
 print("--- between two sides")
 let ht = try Trust(vault: Mem()), vt = try Trust(vault: Mem()); try ht.add(viewer: Device(key: vt.identity.publicKey, name: "One"))
 var skips: [String] = [], keyTypes: [Bool] = [], progress: [String] = [], stops = 0
