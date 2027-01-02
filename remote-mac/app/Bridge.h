@@ -8,6 +8,10 @@ enum { ORDER_DECODE = 1, ORDER_DROP = 2, ORDER_ACK = 3, ORDER_ASK = 4 };
 // What `rd_race_next` says, and why it ended, the same as in core/race.blood.
 enum { RACE_BEGIN = 1, RACE_VIEW = 2, RACE_CONNECT = 3, RACE_OFFER = 4, RACE_JOIN = 5, RACE_CLOSE = 6, RACE_DROP_UDP = 7, RACE_WON = 8, RACE_LOST = 9, RACE_END = 10, RACE_ASK = 11, RACE_DROP_RELAY = 12 };
 enum { WHY_USER = 0, WHY_VIEWER = 1, WHY_RELAY = 2 };
+// What `rd_fetch_next` and `rd_fetch_part` say, and the states of a copy, the same as in core/files.blood.
+enum { FETCH_ASK = 1, FETCH_FOLDER = 2, FETCH_EMPTY = 3, FETCH_SKIP = 4, FETCH_END = 5 };
+enum { PART_BAD = 0, PART_WRITE = 1, PART_LOST = 2, PART_IGNORE = 3 };
+enum { FETCH_PROMISED = 0, FETCH_RUNNING = 1, FETCH_ENDING = 2, FETCH_DONE = 3, FETCH_FAILED = 4 };
 // Flags of COVER.
 enum { COVER_OFF = 0, COVER_ON = 1, COVER_LEAVE = 2 };
 enum { IN_MOVE = 1, IN_BUTTON_DOWN = 2, IN_BUTTON_UP = 3, IN_KEY_DOWN = 4, IN_KEY_UP = 5, IN_SCROLL = 6 };

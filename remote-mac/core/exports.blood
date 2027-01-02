@@ -90,14 +90,56 @@ pub fn put_file_entry(e: rd.FileEntry, mut out: [u8]) -> u32 { flag(rd.put_file_
 @export("rd_file_list")
 pub fn file_list(src: [u8], mut total: u64) -> u32 { rd.file_list(src, mut total) }
 
-@export("rd_flow_start")
-pub fn flow_start(mut f: rd.Flow) { f = rd.Flow.start() }
+@export("rd_put_file_get")
+pub fn put_file_get(p: rd.Piece, mut out: [u8]) -> u32 { flag(rd.put_file_get(p, mut out)) }
 
-@export("rd_flow_ask")
-pub fn flow_ask(mut f: rd.Flow) -> u32 { flag(f.ask()) }
+@export("rd_parse_file_get")
+pub fn parse_file_get(src: [u8], mut p: rd.Piece) -> u32 { flag(rd.parse_file_get(src, mut p)) }
 
-@export("rd_flow_answer")
-pub fn flow_answer(mut f: rd.Flow, took_us: u64) { f.answer(took_us) }
+@export("rd_put_file_part")
+pub fn put_file_part(entry: u32, status: u32, offset: u64, mut out: [u8]) -> u32 { flag(rd.put_file_part(entry, status, offset, mut out)) }
+
+@export("rd_fetch_start")
+pub fn fetch_start(mut f: rd.Fetch) { f = rd.Fetch.start() }
+
+@export("rd_fetch_run")
+pub fn fetch_run(mut f: rd.Fetch, now_us: u64) -> u32 { flag(f.run(now_us)) }
+
+@export("rd_fetch_next")
+pub fn fetch_next(mut f: rd.Fetch, kind: u32, size: u64, now_us: u64, mut s: rd.FetchStep) -> u32 { flag(f.next(kind, size, now_us, mut s)) }
+
+@export("rd_fetch_part")
+pub fn fetch_part(mut f: rd.Fetch, src: [u8], now_us: u64, mut w: rd.FetchWrite) -> u32 { f.part(src, now_us, mut w) }
+
+@export("rd_fetch_end")
+pub fn fetch_end(mut f: rd.Fetch) -> u32 { flag(f.end()) }
+
+@export("rd_fetch_fail")
+pub fn fetch_fail(mut f: rd.Fetch) -> u32 { flag(f.fail()) }
+
+@export("rd_fetch_stalled")
+pub fn fetch_stalled(f: rd.Fetch, now_us: u64) -> u32 { flag(f.stalled(now_us)) }
+
+@export("rd_offers_start")
+pub fn offers_start(mut o: rd.Offers) { o = rd.Offers.start() }
+
+@export("rd_offers_add")
+pub fn offers_add(mut o: rd.Offers, id: u32, total: u64) { o.add(id, total) }
+
+@export("rd_offers_clear")
+pub fn offers_clear(mut o: rd.Offers) { o.clear() }
+
+@export("rd_offers_asked")
+pub fn offers_asked(mut o: rd.Offers, id: u32, p: rd.Piece, size: u64, now_us: u64) -> u32 { flag(o.asked(id, p, size, now_us)) }
+
+@export("rd_offers_read")
+pub fn offers_read(mut o: rd.Offers) { o.read() }
+
+@export("rd_offers_taken")
+pub fn offers_taken(o: rd.Offers, now_us: u64) -> u32 { flag(o.taken(now_us)) }
+
+@export("rd_offers_sending")
+pub fn offers_sending(o: rd.Offers, now_us: u64, mut s: rd.Sending) -> u32 { flag(o.sending(now_us, mut s)) }
 
 @export("rd_ping_flags")
 pub fn ping_flags(s: rd.PingState) -> u32 { rd.ping_flags(s) }
