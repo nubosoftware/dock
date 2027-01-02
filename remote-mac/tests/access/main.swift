@@ -73,7 +73,7 @@ b.access.heard(nil); ok(b.row(a)?.action == .connect, "a server that is away cha
 
 // things that go wrong
 a.vault.broken = true; a.access.allow(b.id, true); settle(); ok(a.trust.viewers.isEmpty && !a.row(b)!.allowed && !a.access.problem.isEmpty, "not on when it could not be saved: \(a.access.problem)"); a.vault.broken = false
-hub.refuse = "rate_limited"; a.access.allow(c.id, true); settle(); hub.refuse = nil; wait(3) { hub.lists[a.id]?.1 == [c.id] }; ok(hub.lists[a.id]?.1 == [c.id], "publishing is tried again")
+hub.refuse = "rate_limited"; a.access.allow(c.id, true); settle(); hub.refuse = nil; wait(3) { hub.lists[a.id]?.1 == [c.id] }; settle(); ok(hub.lists[a.id]?.1 == [c.id], "publishing is tried again")
 hub.old = true; for m in hub.macs { m.access.heard(nil) }; hub.tell(); settle(); n = hub.log.count; for _ in 0..<5 { wait(1) { false } }
 ok(a.access.oldServer && a.row(b)!.action == .connect && b.row(a)!.action == .none && c.row(a)!.action == .connect, "an older server: no asking, and known Macs stay"); ok(hub.log.count == n, "an older server is not asked again and again")
 
