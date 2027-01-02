@@ -38,7 +38,7 @@ final class Viewer {
     private var coverState = CoverState(), onCover: (CoverState) -> Void = { _ in }
     /// Calls `f` now and after each change, on this viewer's queue.
     func watchCover(_ f: @escaping (CoverState) -> Void) { queue.async { self.onCover = f; f(self.coverState) } }
-    func setCover(_ on: Bool) { act { v in if v.coverState.can { v.asked = true; v.peer?.send(kind: MSG_COVER, flags: UInt32(on ? COVER_ON : COVER_OFF)) } } }
+    func setCover(_ on: Bool) { act { v in if v.coverState.can { v.asked = true; v.usedCover = true; v.peer?.send(kind: MSG_COVER, flags: UInt32(on ? COVER_ON : COVER_OFF)) } } }
     /// The host's virtual screen.
     struct ScreenState: Equatable { var can = false, on = false, failed = false }
     private var screenState = ScreenState(), onScreen: (ScreenState) -> Void = { _ in }
@@ -46,7 +46,7 @@ final class Viewer {
     /// In points, or nil for none.
     func setScreen(_ size: CGSize?, retina: Bool = true) {
         let id = size.map { UInt32(max(640, min(3840, $0.width))) << 16 | UInt32(max(400, min(2400, $0.height))) } ?? 0
-        act { v in if v.screenState.can { v.asked = true; v.peer?.send(kind: MSG_SCREEN, flags: retina ? 1 : 0, id: id) } }
+        act { v in if v.screenState.can { v.asked = true; v.usedScreen = true; v.peer?.send(kind: MSG_SCREEN, flags: retina ? 1 : 0, id: id) } }
     }
     /// The host's lock screen. `wrong`: the last password did not unlock it. `untyped`: it could not be typed.
     struct LockState: Equatable { var can = false, locked = false, wrong = false, untyped = false }
@@ -58,6 +58,8 @@ final class Viewer {
     /// The host was asked for black screens or a virtual one, or to unlock, and has not told how that went. And it has told what
     /// it can do, and sent a picture.
     private var asked = false, unlocking = false, pinged = false, pictured = false
+    /// They were asked for in this session. The host may still be making them when it ends.
+    private var usedCover = false, usedScreen = false
 
     // Moving to another connection
 
@@ -218,10 +220,11 @@ final class Viewer {
     /// `then` is called when whatever carries the connection may end too. `leaves`: the user does not go on over another connection.
     func close(leaves: Bool = true, then: @escaping () -> Void = {}) {
         queue.async { [self] in
-            guard let peer, leaves, coverState.on || screenState.on else { self.peer?.close(""); return then() }
+            let black = coverState.on || usedCover, virtual = screenState.on || usedScreen
+            guard let peer, leaves, black || virtual else { self.peer?.close(""); return then() }
             // The host need not wait for this Mac to come back.
-            if coverState.on { peer.send(kind: MSG_COVER, flags: UInt32(COVER_LEAVE)) }
-            if screenState.on { peer.send(kind: MSG_SCREEN) }
+            if black { peer.send(kind: MSG_COVER, flags: UInt32(COVER_LEAVE)) }
+            if virtual { peer.send(kind: MSG_SCREEN) }
             queue.asyncAfter(deadline: .now() + 0.3) { [self] in self.peer?.close(""); then() }
         }
     }

@@ -275,9 +275,9 @@ test "a password is typed only into a locked computer, one at a time" {
 test "no input is played or kept while a password is typed" {
     let d = desk()
     d.drags = 1
+    assert d.drop(false)
     let _ = d.unlock(true, true)
     for k in 1..7u32 { assert d.input(k, 0) == 0 }
-    assert d.drop(false)
     assert d.input(KEY_DOWN, 0) == 0 && d.press == desk().press
     d.unlock_done(UNLOCK_OPEN)
     assert d.input(KEY_DOWN, 0) == INPUT_KEEP
@@ -422,6 +422,32 @@ test "a drag does not leave while the host drops something" {
     assert d.drop(false) && !d.hand_over(8, true)
     d.hand_done()
     assert d.hand_over(8, true)
+}
+
+test "how a password did is told only to the viewer that sent it" {
+    for asks in [false, true] {
+        for result in 0..3u32 {
+            let d = desk()
+            assert d.unlock(true, true)
+            d.end(0)
+            d.begin()
+            // This one is not typed, so its viewer must not think that it was wrong.
+            if asks { assert !d.unlock(true, true) }
+            d.unlock_done(result)
+            assert d.unlocked == (if asks { UNLOCK_UNTYPED } else { UNLOCK_OPEN })
+            assert d.unlock(true, true)
+            d.unlock_done(UNLOCK_WRONG)
+            assert d.unlocked == UNLOCK_WRONG
+        }
+    }
+}
+
+test "nothing is dropped while a password is typed" {
+    let d = desk()
+    let _ = d.unlock(true, true)
+    assert !d.drop(false)
+    d.unlock_done(UNLOCK_OPEN)
+    assert d.drop(false)
 }
 
 /// Plays macOS and both people. What is black or virtual there is only what the steps did.

@@ -78,6 +78,8 @@ pub struct Desk {
     /// The password is being typed.
     pub unlocking: u32
     pub unlocked: u32
+    /// The password is from a viewer before this one: 1, or 2 when this one has sent one meanwhile, which is not typed.
+    pub foreign: u32
     /// The caller moves the pointer itself, for a drop or a drag.
     pub hand: u32
     /// The viewer can take files that are dragged here.
@@ -98,7 +100,7 @@ pub fn Desk.start(may: bool, screens: bool, keep_us: u64) -> Desk {
     Desk {
         steps: [Step { what: 0, id: 0 }; 8], decided: 0, may: one(may), screens: one(screens), sharing: 1, peer: 0, leaving: 0,
         covering: 0, then: STAY, covered: 0, cover_failed: 0, changing: 0, size: 0, retina: 0, screen_on: 0, screen_failed: 0,
-        again: 0, again_size: 0, again_retina: 0, unlocking: 0, unlocked: UNLOCK_OPEN, hand: 0, drags: 0, press: 0, looks: 0,
+        again: 0, again_size: 0, again_retina: 0, unlocking: 0, unlocked: UNLOCK_OPEN, foreign: 0, hand: 0, drags: 0, press: 0, looks: 0,
         has_list: 0, list: 0, keep_us: keep_us, cover_us: 0, screen_us: 0,
     }
 }
@@ -112,6 +114,7 @@ pub fn Desk.begin(mut d: Desk) {
     d.cover_failed = 0
     d.screen_failed = 0
     d.unlocked = UNLOCK_OPEN
+    d.foreign = d.unlocking
     d.cover_us = 0
     d.screen_us = 0
     d.drags = 0
@@ -263,7 +266,11 @@ pub fn Desk.screen_lost(mut d: Desk) {
 /// The viewer sent a password. `locked`: this computer is. `fits`: it is text that can be typed. True when it should be typed, after
 /// the steps, and `unlock_done` called then. The password itself does not come here.
 pub fn Desk.unlock(mut d: Desk, locked: bool, fits: bool) -> bool {
-    if d.may == 0 || d.peer == 0 || d.unlocking != 0 { return false }
+    if d.may == 0 || d.peer == 0 { return false }
+    if d.unlocking != 0 {
+        if d.foreign != 0 { d.foreign = 2 }
+        return false
+    }
     d.unlocked = if locked && !fits { UNLOCK_UNTYPED } else { UNLOCK_OPEN }
     let types = locked && fits
     if types {
@@ -274,10 +281,16 @@ pub fn Desk.unlock(mut d: Desk, locked: bool, fits: bool) -> bool {
     types
 }
 
+/// A viewer that hears of a wrong password forgets the one it has saved, so it must be its own.
 pub fn Desk.unlock_done(mut d: Desk, result: u32) {
     if d.unlocking == 0 { return }
     d.unlocking = 0
-    d.unlocked = result
+    d.unlocked = match d.foreign {
+        0 => result,
+        1 => UNLOCK_OPEN,
+        _ => UNLOCK_UNTYPED,
+    }
+    d.foreign = 0
     d.add(DESK_TELL, 0)
 }
 
@@ -329,9 +342,10 @@ pub fn Desk.hand_over(mut d: Desk, id: u32, held: bool) -> bool {
     true
 }
 
-/// Whether files can be dropped here now. `held`: somebody holds a button. Call `hand_done` then.
+/// Whether files can be dropped here now. `held`: somebody holds a button. Not while a password is typed: a click could take it
+/// out of its field. Call `hand_done` then.
 pub fn Desk.drop(mut d: Desk, held: bool) -> bool {
-    if held || d.hand != 0 { return false }
+    if held || d.hand != 0 || d.unlocking != 0 { return false }
     d.hand = 1
     true
 }

@@ -48,7 +48,7 @@ a = See(47221); wait(3) { a.s.can }; a.v.setCover(true); wait(3) { a.s.on }; t =
 // Asked for, and no longer wanted before the screens are black. The app drops its host as soon as sharing stops.
 h = host(47223); a = See(47223); wait(3) { a.s.can }; fake.hold = 0.3
 a.v.setCover(true); a.v.setCover(false); wait(3) { fake.log.count == 2 }; ok(fake.log == ["cover", "show"] && !fake.black, "turned off while they turn black: shown again"); fake.log = []
-a.v.setCover(true); pause(0.1); a.v.close(); wait(2) { fake.log.count == 2 }; ok(fake.log == ["cover", "lock"] && !fake.black, "the viewer leaves meanwhile: locked"); wait(2) { a.why != nil }; fake.log = []
+a.v.setCover(true); pause(0.1); t = Date(); a.v.close(); wait(2) { fake.log.count == 2 }; ok(fake.log == ["cover", "lock"] && !fake.black && Date().timeIntervalSince(t) < 1, "the viewer closes the window meanwhile: locked at once"); wait(2) { a.why != nil }; fake.log = []
 a = See(47223); wait(3) { a.s.can }; a.v.setCover(true); pause(0.1); h.stop(); h = host(47224); wait(2) { fake.log.count == 2 }; ok(fake.log == ["cover", "lock"] && !fake.black, "sharing stops meanwhile: locked"); fake.log = []; fake.hold = 0; h.stop()
 h = host(47222, control: false); a = See(47222); pause(0.5); ok(a.up && !a.s.can, "not offered to a viewer that may only look"); a.v.setCover(true); pause(0.3); ok(fake.log.isEmpty, "nor done"); h.stop()
 

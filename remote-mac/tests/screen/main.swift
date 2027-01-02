@@ -39,6 +39,7 @@ a = See(47241); wait(3) { a.s.can }; a.v.setScreen(CGSize(width: 1000, height: 7
 a = See(47241); wait(3) { a.s.can }; fake.works = false; a.v.setScreen(CGSize(width: 1000, height: 700)); wait(3) { a.s.failed }; ok(a.s.failed && !a.s.on && a.sees(640, 360) && a.why == nil, "it did not work: the viewer knows, and still sees the real screen"); fake.works = true
 a.v.setScreen(CGSize(width: 1000, height: 700)); wait(3) { a.s.on }; ok(a.s == .init(can: true, on: true), "and can try again"); fake.log = []
 h.stop(); wait(2) { !fake.log.isEmpty }; ok(fake.log == ["none"], "gone when sharing stops"); fake.log = []
+h = host(47247); a = See(47247); wait(3) { a.s.can }; a.v.setScreen(CGSize(width: 1000, height: 700)); pause(0.05); let t2 = Date(); a.v.close(); wait(2) { fake.log.count == 2 }; ok(fake.log == ["1000x700@2", "none"] && Date().timeIntervalSince(t2) < 1, "gone at once when the viewer closes the window while it is made"); wait(2) { a.why != nil }; fake.log = []; h.stop()
 // The app drops its host as soon as sharing stops.
 h = host(47245); a = See(47245); wait(3) { a.s.can }; a.v.setScreen(CGSize(width: 1000, height: 700)); pause(0.05); h.stop(); h = host(47246); wait(2) { fake.log.count == 2 }; ok(fake.log == ["1000x700@2", "none"], "gone when sharing stops while it is made"); fake.log = []; h.stop()
 h = host(47242, control: false); a = See(47242); pause(0.4); a.v.setScreen(real); pause(0.3); ok(a.up && !a.s.can && fake.log.isEmpty, "not for a viewer that may only look"); h.stop()
