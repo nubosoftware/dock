@@ -189,7 +189,7 @@ ok(t.route == .relay && t.frames > 30 && signals == 0, "always use relay skips U
 t.end(h)
 RelayHost.udpEnabled = false
 t = Try(v, h, nil).settle()
-ok(t.route == .relay && t.frames > 30 && t.took < Connector.udpSeconds + 4.0, String(format: "an old host that never answers falls back to the relay after %.2f s: ", t.took) + t.text)
+ok(t.route == .relay && t.frames > 30 && t.took < 3.0 + 4.0, String(format: "an old host that never answers falls back to the relay after %.2f s: ", t.took) + t.text)
 t.end(h); RelayHost.udpEnabled = true
 // The host cannot join the relay: while its UDP path may still open, the viewer is not told, and UDP connects.
 RelayHost.testRelayError = "relay_unreachable"; v.pushes = []

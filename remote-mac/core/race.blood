@@ -1,0 +1,352 @@
+/// Which path to another computer is tried, and which one wins: TCP to an address on this network, UDP through WebRTC, or the
+/// relay. The first two race. The relay is joined only when neither is left, or has connected within a head start. The caller
+/// opens and closes the connections and keeps the reasons; this only knows what is open.
+namespace rd
+
+pub const DIRECT: u32 = 1
+pub const UDP: u32 = 2
+pub const RELAY: u32 = 3
+
+/// What to do. `id` is in brackets. Call `begin` with what is known now.
+pub const RACE_BEGIN: u32 = 1
+/// Connect a viewer over this route (route).
+pub const RACE_VIEW: u32 = 2
+/// Send `connect` to the service (1 when the answer may lead to UDP).
+pub const RACE_CONNECT: u32 = 3
+/// Offer a UDP path.
+pub const RACE_OFFER: u32 = 4
+/// Join the relay with the seat from the service.
+pub const RACE_JOIN: u32 = 5
+/// Close the viewer that is still connecting over this route (route).
+pub const RACE_CLOSE: u32 = 6
+/// Close the UDP path.
+pub const RACE_DROP_UDP: u32 = 7
+/// This route has the session (route).
+pub const RACE_WON: u32 = 8
+/// Close everything. It is made again later (why).
+pub const RACE_LOST: u32 = 9
+/// Close everything. It is over (why).
+pub const RACE_END: u32 = 10
+
+/// Where the reason is: nobody needs one, with the viewer that closed, or with the relay, the service or the other computer.
+pub const WHY_USER: u32 = 0
+pub const WHY_VIEWER: u32 = 1
+pub const WHY_RELAY: u32 = 2
+
+/// Nothing is open: before the first try, and between two.
+priv const IDLE: u32 = 0
+priv const TRYING: u32 = 1
+priv const CONNECTED: u32 = 2
+priv const OVER: u32 = 3
+
+/// The UDP path: being made, open and waiting for direct TCP, or in use.
+priv const UDP_NEW: u32 = 1
+priv const UDP_OPEN: u32 = 2
+priv const UDP_USED: u32 = 3
+
+/// The head start of direct TCP and UDP over the relay. Long enough for bad Wi-Fi, short enough to wait for when the other
+/// computer is elsewhere. An older host never answers the UDP offer, and costs this much.
+pub const HEAD_US: u64 = 3_000_000
+/// How long an open UDP path waits for a direct TCP try that is still going. Both handshakes at once would give the host two
+/// sessions from this computer, and it keeps the newer one.
+priv const GRACE_US: u64 = 1_000_000
+/// Never more, because somebody is waiting in front of the window.
+priv const LONGEST_MS: u32 = 10_000
+
+@repr(C) @derive(Copy)
+pub struct Race {
+    pub retry: Retry
+    /// Steps that were decided and not taken yet.
+    pub steps: [Step; 8]
+    pub decided: u32
+    pub phase: u32
+    /// Counts the tries, so that the caller can tell an old answer from a new one.
+    pub tries: u32
+    pub always_relay: u32
+    /// Once a session has worked, a lost one is made again until the user or the other computer ends it.
+    pub worked: u32
+    /// Viewers that are still connecting, one bit for each route.
+    pub trying: u32
+    /// The route of the session, or 0.
+    pub route: u32
+    pub udp: u32
+    /// `connect` was sent in this try, and the service has answered.
+    pub asked: u32
+    pub answered: u32
+    /// The seat at the relay is kept for later, or in use.
+    pub seated: u32
+    pub joining: u32
+    /// The relay cannot be used: 1, or 2 when trying again makes no sense. Told only when nothing direct is left.
+    pub refused: u32
+    pub random: u32
+    /// When the head start and the wait for direct TCP end, and when to try again. 0 for never.
+    pub head_us: u64
+    pub grace_us: u64
+    pub again_us: u64
+}
+
+pub fn Race.start(always_relay: bool) -> Race {
+    Race {
+        retry: Retry.start(), steps: [Step { what: 0, id: 0 }; 8], decided: 0, phase: IDLE, tries: 0,
+        always_relay: if always_relay { 1 } else { 0 }, worked: 0, trying: 0, route: 0, udp: 0, asked: 0, answered: 0, seated: 0,
+        joining: 0, refused: 0, random: 0, head_us: 0, grace_us: 0, again_us: 0,
+    }
+}
+
+/// Starts a try. `direct`: there is an address on this network. `online`: the service can be asked.
+pub fn Race.begin(mut r: Race, direct: bool, online: bool, now_us: u64, random: u32) {
+    if r.phase != IDLE { return }
+    r.clear()
+    r.phase = TRYING
+    r.tries += 1
+    r.random = random
+    let address = direct && r.always_relay == 0
+    if !address && !online {
+        r.fail(WHY_RELAY, false, now_us)
+        return
+    }
+    if address { r.view(DIRECT) }
+    if !online { return }
+    r.asked = 1
+    r.add(RACE_CONNECT, 1 - r.always_relay)
+    if r.always_relay == 0 { r.head_us = now_us + HEAD_US }
+}
+
+/// The service gave a seat at the relay. `stun`: it also named servers that a UDP path needs.
+pub fn Race.seat(mut r: Race, stun: bool, now_us: u64) {
+    if r.phase != TRYING || r.asked == 0 || r.answered != 0 { return }
+    r.answered = 1
+    r.seated = 1
+    if stun && r.head_us != 0 {
+        r.udp = UDP_NEW
+        r.add(RACE_OFFER, 0)
+    }
+    r.go_on(now_us)
+}
+
+/// The service or the other computer said no. That one answers no UDP offer then. `final`: trying again makes no sense.
+pub fn Race.refused(mut r: Race, final: bool, now_us: u64) {
+    if r.phase != TRYING || r.asked == 0 { return }
+    r.answered = 1
+    r.seated = 0
+    r.refused = if final { 2 } else { 1 }
+    r.drop_udp()
+    r.go_on(now_us)
+}
+
+/// The relay that was being joined said no.
+pub fn Race.relay_failed(mut r: Race, final: bool, now_us: u64) {
+    if r.phase == TRYING && r.joining != 0 { r.fail(WHY_RELAY, final, now_us) }
+}
+
+/// The relay leads to the other computer now.
+pub fn Race.relay_open(mut r: Race) {
+    if r.phase == TRYING && r.joining != 0 && !r.tries_route(RELAY) { r.view(RELAY) }
+}
+
+/// The UDP path leads to the other computer now.
+pub fn Race.udp_open(mut r: Race, now_us: u64) {
+    if r.phase != TRYING || r.udp != UDP_NEW { return }
+    r.udp = UDP_OPEN
+    if r.tries_route(DIRECT) { r.grace_us = now_us + GRACE_US } else { r.use_udp() }
+}
+
+/// The UDP path closed by itself. The viewer of a running session notices on its own.
+pub fn Race.udp_failed(mut r: Race, now_us: u64) {
+    if r.udp == 0 { return }
+    r.udp = 0
+    r.grace_us = 0
+    r.close(UDP)
+    r.go_on(now_us)
+}
+
+/// A viewer connected. The first one wins.
+pub fn Race.connected(mut r: Race, route: u32, now_us: u64) {
+    if r.phase != TRYING || !r.tries_route(route) { return }
+    r.trying = r.trying & ~route_bit(route)
+    for other in [DIRECT, UDP, RELAY] { r.close(other) }
+    if route != UDP { r.drop_udp() }
+    r.phase = CONNECTED
+    r.route = route
+    r.worked = 1
+    r.seated = 0
+    r.head_us = 0
+    r.grace_us = 0
+    r.retry.ready(now_us)
+    r.add(RACE_WON, route)
+}
+
+/// A viewer closed by itself. `may_return`: the other computer did not end it on purpose.
+pub fn Race.closed(mut r: Race, route: u32, may_return: bool, now_us: u64) {
+    if r.phase == CONNECTED && route == r.route {
+        r.fail(WHY_VIEWER, !may_return, now_us)
+        return
+    }
+    if r.phase != TRYING || !r.tries_route(route) { return }
+    r.trying = r.trying & ~route_bit(route)
+    // A direct try that fails leaves the others, and the relay after them.
+    if route == RELAY || r.asked == 0 {
+        r.fail(WHY_VIEWER, !may_return, now_us)
+        return
+    }
+    if route == DIRECT { r.use_udp() } else { r.drop_udp() }
+    r.go_on(now_us)
+}
+
+/// Call this at the time that `due` gives.
+pub fn Race.tick(mut r: Race, now_us: u64) {
+    if r.again_us != 0 && now_us >= r.again_us {
+        r.again_us = 0
+        r.add(RACE_BEGIN, 0)
+    }
+    if r.head_us != 0 && now_us >= r.head_us {
+        r.head_us = 0
+        r.close(DIRECT)
+        r.drop_udp()
+        r.go_on(now_us)
+    }
+    if r.grace_us != 0 && now_us >= r.grace_us { r.use_udp() }
+}
+
+/// When to call `tick`, or 0. It changes with every event.
+pub fn Race.due(r: Race) -> u64 {
+    let first: u64 = 0
+    for t in [r.head_us, r.grace_us, r.again_us] { if t != 0 && (first == 0 || t < first) { first = t } }
+    first
+}
+
+/// The user closed the window.
+pub fn Race.cancel(mut r: Race) { if r.phase != OVER { r.end(WHY_USER) } }
+
+/// Writes the next step to `s`. After each event, call it until it is false.
+pub fn Race.next(mut r: Race, mut s: Step) -> bool {
+    if r.decided == 0 { return false }
+    s = r.steps[0]
+    r.decided -= 1
+    for i in 0..r.decided.to_u64() { r.steps[i] = r.steps[i + 1] }
+    true
+}
+
+priv fn route_bit(route: u32) -> u32 { if route >= DIRECT && route <= RELAY { 1u32 << route } else { 0 } }
+
+priv fn Race.tries_route(r: Race, route: u32) -> bool { (r.trying & route_bit(route)) != 0 }
+
+priv fn Race.add(mut r: Race, what: u32, id: u32) {
+    r.steps[r.decided.to_u64()] = Step { what: what, id: id }
+    r.decided += 1
+}
+
+priv fn Race.view(mut r: Race, route: u32) {
+    r.trying = r.trying | route_bit(route)
+    r.add(RACE_VIEW, route)
+}
+
+priv fn Race.close(mut r: Race, route: u32) {
+    if !r.tries_route(route) { return }
+    r.trying = r.trying & ~route_bit(route)
+    r.add(RACE_CLOSE, route)
+}
+
+priv fn Race.use_udp(mut r: Race) {
+    if r.udp != UDP_OPEN { return }
+    r.udp = UDP_USED
+    r.grace_us = 0
+    r.view(UDP)
+}
+
+priv fn Race.drop_udp(mut r: Race) {
+    if r.udp != 0 { r.add(RACE_DROP_UDP, 0) }
+    r.udp = 0
+    r.grace_us = 0
+    r.close(UDP)
+}
+
+/// Once nothing direct is left, joins the relay, or tells why it cannot. Without an answer from the service yet, that comes here
+/// again.
+priv fn Race.go_on(mut r: Race, now_us: u64) {
+    if r.phase != TRYING || r.udp != 0 || r.tries_route(DIRECT) || r.tries_route(UDP) { return }
+    if r.refused != 0 {
+        r.fail(WHY_RELAY, r.refused == 2, now_us)
+        return
+    }
+    if r.seated == 0 { return }
+    r.seated = 0
+    r.joining = 1
+    r.add(RACE_JOIN, 0)
+}
+
+/// Ends, or tries again if there was a session before.
+priv fn Race.fail(mut r: Race, why: u32, final: bool, now_us: u64) {
+    if final || r.worked == 0 {
+        r.end(why)
+        return
+    }
+    r.clear()
+    r.again_us = now_us + std.num.min(r.retry.closed(0, now_us, r.random), LONGEST_MS).to_u64() * 1000
+    r.add(RACE_LOST, why)
+}
+
+priv fn Race.end(mut r: Race, why: u32) {
+    r.clear()
+    r.phase = OVER
+    r.add(RACE_END, why)
+}
+
+/// Nothing is open any more, and steps that were not taken yet are not needed.
+priv fn Race.clear(mut r: Race) {
+    r.phase = IDLE
+    r.decided = 0
+    r.trying = 0
+    r.route = 0
+    r.udp = 0
+    r.asked = 0
+    r.answered = 0
+    r.seated = 0
+    r.joining = 0
+    r.refused = 0
+    r.head_us = 0
+    r.grace_us = 0
+    r.again_us = 0
+}
+
+/// What the host tells a viewer whose relay or UDP path did not come about, for one session. The viewer waits for both.
+@repr(C) @derive(Copy)
+pub struct Answer {
+    /// The relay is being joined, or is in use.
+    pub relay: u32
+    /// 1 while the UDP path may still open, 2 once it has.
+    pub udp: u32
+    /// The relay failed while the UDP path might still open. Telling the viewer then would end that too.
+    pub held: u32
+}
+
+pub fn Answer.start() -> Answer { Answer { relay: 1, udp: 0, held: 0 } }
+
+pub fn Answer.udp_started(mut a: Answer) { if a.udp == 0 { a.udp = 1 } }
+
+pub fn Answer.udp_opened(mut a: Answer) {
+    if a.udp != 1 { return }
+    a.udp = 2
+    a.held = 0
+}
+
+/// `failed`: not because the session ended, or because the viewer never came. True: tell the viewer now.
+pub fn Answer.relay_ended(mut a: Answer, failed: bool) -> bool {
+    if a.relay == 0 { return false }
+    a.relay = 0
+    if !failed { return false }
+    if a.udp == 1 { a.held = 1 }
+    a.udp == 0
+}
+
+/// It ended, or did not open in time. True: tell the viewer now why the relay failed.
+pub fn Answer.udp_ended(mut a: Answer) -> bool {
+    if a.udp == 0 { return false }
+    a.udp = 0
+    let tell = a.held != 0
+    a.held = 0
+    tell
+}
+
+/// Nothing is left of the session.
+pub fn Answer.over(a: Answer) -> bool { a.relay == 0 && a.udp == 0 }
