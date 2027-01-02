@@ -307,6 +307,8 @@ final class Connector {
     private var race = rd_Race(), timer: DispatchWorkItem?
     /// The viewer of the session, or those that are still connecting. Racing paths each get one.
     private var viewers: [Route: Viewer] = [:]
+    /// The viewer on the relay, while the session moves from it to UDP.
+    private var parked: Viewer?
     /// Where each path leads: the address on this network, or one on this Mac that goes through the UDP path or the relay.
     private var at: [Route: NWEndpoint] = [:]
     private var rtc: RTCPath?, bridge: RelayBridge?
@@ -366,6 +368,8 @@ final class Connector {
     private func run() {
         var s = rd_Step()
         while rd_race_next(&race, &s) == 1 { act(Int(s.what), s.id) }
+        // Without a login over UDP any more, the session did not move.
+        if let p = parked, race.trying >> Route.udp.number & 1 == 0 { parked = nil; p.stays() }
         timer?.cancel(); timer = nil
         let due = rd_race_due(&race), now = nowUs()
         guard due > 0 else { return }
@@ -400,12 +404,23 @@ final class Connector {
             bridge = nil
             b?.cancel()
         case RACE_ASK:
-            viewers[.relay]?.calm { [weak self] yes in DispatchQueue.main.async {
-                guard let self, yes else { return }
-                rd_race_may_move(&self.race, nowUs())
-                self.run()
-            } }
-        case RACE_WON: if let route, let v = viewers[route] { note("\(route.rawValue) has the session"); onConnected(v, route) }
+            guard let v = viewers[.relay] else { return }
+            v.park { [weak self] yes in
+                guard yes else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.viewers[.relay] === v else { return v.stays() }
+                    self.parked = v
+                    rd_race_may_move(&self.race, nowUs())
+                    self.run()
+                }
+            }
+        case RACE_WON:
+            guard let route, let v = viewers[route] else { return }
+            note("\(route.rawValue) has the session")
+            let old = parked
+            parked = nil
+            onConnected(v, route)
+            old?.moves(to: v)
         case RACE_LOST:
             let why = reason(Int(id))
             note("the session is lost")

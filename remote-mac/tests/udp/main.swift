@@ -148,7 +148,8 @@ final class Mac { let trust = try! Trust(vault: Mem()), account: Account; var do
       case "session.signal": if slow > 0 { let c = connector; DispatchQueue.main.asyncAfter(deadline: .now() + slow) { c?.signal(m) } } else { connector?.signal(m) }; door.signal(m)
       default: break } }
     account.signIn(provider: "google") { u in URLSession(configuration: .ephemeral).dataTask(with: u).resume() }; wait(30) { self.account.state == .online || self.account.state == .signedOut } }
-  func share(_ p: UInt16, bitrate: UInt32 = 30_000_000) { var o = Host.Options(identity: trust.identity, trusted: { [trust] in trust.viewer($0)?.name }, port: p, loopbackOnly: true, advertise: false, dryRunInput: true, bitrate: bitrate)
+  func share(_ p: UInt16, bitrate: UInt32 = 30_000_000, opener: ScreenOpener? = nil) { var o = Host.Options(identity: trust.identity, trusted: { [trust] in trust.viewer($0)?.name }, port: p, loopbackOnly: true, advertise: false, dryRunInput: true, bitrate: bitrate)
+    if let opener { o.opener = opener }
     o.makeSource = { q, _ in TestSource(queue: q, width: 1920, height: 1080) }; o.makePointer = { TestPointer() }
     let h = Host(o); h.onStatus = { s in DispatchQueue.main.async { self.status = s; self.statuses.append(s); if s.contains(" is connected (") { self.sessions += 1 } } }; try! h.start(); host = h; wait(8) { h.listeningPort != 0 } } }
 final class Try { var route: Route?, routes: [Route] = [], viewer: Viewer?, why: String?, frames = 0, lost = 0; let c: Connector; let started = Date(); var took = 0.0
@@ -248,6 +249,24 @@ var key = rd_Input(); key.kind = UInt32(IN_KEY_DOWN); key.code = 0; t.viewer?.se
 let whileDown = t.routes; key.kind = UInt32(IN_KEY_UP); t.viewer?.send(key); wait(5) { t.route == .udp }
 ok(whileDown == [.relay] && t.routes == [.relay, .udp] && t.lost == 0, "no move while a key is down: \(whileDown), then \(t.routes), \(t.text)")
 t.end(h)
+// What the user does during the login waits, and goes to the session that is left.
+t = Try(v, h, nil); wait(8) { t.route == .relay && t.frames > 10 }
+let relayed = t.viewer, prepared = t.c.prepare, connected = t.c.onConnected, atHost = h.host!.snapshot().inputs; var atLogin = -1
+t.c.prepare = { w in prepared(w); for k in [IN_KEY_DOWN, IN_KEY_UP] { relayed?.send(rd_Input(kind: UInt32(k), x: 0, y: 0, code: 0, mods: 0, clicks: 0, dx: 0, dy: 0)) } }
+t.c.onConnected = { w, r in Thread.sleep(forTimeInterval: 0.1); atLogin = h.host!.snapshot().inputs - atHost; connected(w, r) }
+wait(8) { t.route == .udp }; wait(3) { h.host!.snapshot().inputs == atHost + 2 }
+// As the end of a drag that began before.
+relayed?.send(rd_Input(kind: UInt32(IN_MOVE), x: 9, y: 9, code: 0, mods: 0, clicks: 0, dx: 0, dy: 0)); wait(3) { h.host!.snapshot().inputs == atHost + 3 }
+ok(t.route == .udp && atLogin == 0 && h.host!.snapshot().inputs == atHost + 3, "typed during the login: \(atLogin) at the host by then, \(h.host!.snapshot().inputs - atHost) of 3 in the end, \(t.text)")
+t.end(h)
+// An unlock whose result is not known yet: the host tells only the session that asked.
+final class Lock: ScreenOpener { var isLocked = true; func unlock(_ password: String, _ done: @escaping (UnlockResult) -> Void) { DispatchQueue.global().asyncAfter(deadline: .now() + 6.2) { done(.wrong) } } }
+h.host!.stop(); h.share(47353, opener: Lock())
+t = Try(v, h, nil); wait(8) { t.route == .relay && t.frames > 10 }
+var toldWrong: Route?; t.viewer?.watchLock { s in if s.wrong { DispatchQueue.main.async { toldWrong = t.route } } }
+t.viewer?.unlock("wrong"); wait(5.5) { t.route == .udp }; let whileUnlocking = t.routes; wait(8) { t.route == .udp }
+ok(whileUnlocking == [.relay] && toldWrong == .relay && t.route == .udp && t.lost == 0, "no move until an unlock is over: \(whileUnlocking), wrong told over \(toldWrong?.rawValue ?? "nothing"), then \(t.text)")
+t.end(h); h.host!.stop(); h.share(47351)
 // A path that fails its check must not cut the session again and again.
 Host.testForgesFingerprint = true
 t = Try(v, h, nil); wait(8) { t.route == .relay && t.frames > 10 }; wait(4) { t.lost > 0 }; wait(20) { t.route == .relay && t.frames > 10 }

@@ -145,7 +145,7 @@ final class Model: ObservableObject {
         let need = sendShortcuts && !Permission.control.given && !needs.contains(.control) && access?.signedOut == false && trust?.hosts.contains(where: \.isUsed) == true
         if need != shortcutsNeed { shortcutsNeed = need }
     }
-    private func startGrab() { if sendShortcuts, window?.isKeyWindow == true { grab?.start() } }
+    private func startGrab(on: Bool = true) { if sendShortcuts, window?.isKeyWindow == true { grab?.start(on: on) } }
 
     // What the window says
 
@@ -401,7 +401,6 @@ final class Model: ObservableObject {
             views = []
             // Without a loss before, the session moved from the relay to a better path.
             let old = shown?.live == true ? shown : nil
-            if old != nil { unlock.lost() }
             self.trust?.used(d.key); shown = view; self.show(view, d.name, route, d.id, unlock, from: old); self.checkShortcuts()
         }
         c.onEnd = { [weak self, weak c] why in
@@ -437,10 +436,10 @@ final class Model: ObservableObject {
     private func show(_ view: RemoteView, _ name: String, _ route: Route, _ id: String, _ unlock: UnlockFlow, from: RemoteView? = nil) {
         connecting = false
         viewStatus = "Connected to \(name) (\(route.rawValue))"
-        let old = window
+        let old = window, keysHere = from != nil && grab?.on == false
         let w = old ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = name
-        w.subtitle = route.rawValue
+        w.subtitle = keysHere ? Self.grabOff : route.rawValue
         self.route = route.rawValue
         shownViewer = view.viewer
         windowID = id
@@ -486,7 +485,7 @@ final class Model: ObservableObject {
         follow(view, id, unlock, moved: from != nil)
         w.makeFirstResponder(view)
         // After reconnecting, the window has the focus already.
-        if w.isKeyWindow { view.viewer.focus(true); startGrab() }
+        if w.isKeyWindow { view.viewer.focus(true); startGrab(on: !keysHere) }
     }
 
     private func hideButtons() { for b in [coverButton, fitButton, unlockButton] { b?.isHidden = true } }

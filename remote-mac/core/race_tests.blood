@@ -246,6 +246,35 @@ test "a move that fails leaves the relay, and is not tried again" {
     assert does(mut r, [RACE_LOST, WHY_VIEWER, RACE_BEGIN, 0, RACE_CONNECT, 1, RACE_OFFER, 0, RACE_JOIN, 0, RACE_VIEW, RELAY, RACE_DROP_UDP, 0, RACE_WON, RELAY])
 }
 
+test "a goodbye over UDP ends the session, also while the one on the relay is still there" {
+    let r = moving()
+    r.closed(UDP, false, 5 * SEC)
+    assert does(mut r, [RACE_DROP_UDP, 0, RACE_END, WHY_VIEWER])
+}
+
+test "a move that took too long is not tried again when the session is made again" {
+    let r = moving()
+    r.tick(7 * SEC + 500_000)
+    r.closed(RELAY, true, 8 * SEC)
+    let _ = does(mut r, [RACE_DROP_UDP, 0, RACE_CLOSE, UDP, RACE_LOST, WHY_VIEWER])
+    r.tick(99 * SEC)
+    r.begin(false, true, 99 * SEC, 0)
+    r.seat(true, 99 * SEC)
+    r.tick(102 * SEC)
+    r.relay_open()
+    r.udp_open(102 * SEC)
+    let _ = does(mut r, [RACE_BEGIN, 0, RACE_CONNECT, 1, RACE_OFFER, 0, RACE_JOIN, 0, RACE_VIEW, RELAY])
+    r.connected(RELAY, 103 * SEC)
+    assert does(mut r, [RACE_DROP_UDP, 0, RACE_WON, RELAY]) && r.due() == 0
+}
+
+test "a relay that fails while its viewer logs in closes that one" {
+    let r = joining()
+    r.relay_open()
+    r.relay_failed(false, 0)
+    assert does(mut r, [RACE_VIEW, RELAY, RACE_CLOSE, RELAY, RACE_DROP_RELAY, 0, RACE_END, WHY_RELAY])
+}
+
 test "a move that takes too long after the relay session has ended is a lost session" {
     let r = moving()
     r.closed(RELAY, true, 5 * SEC)
@@ -267,6 +296,22 @@ test "UDP that opens while the relay is joined waits for it" {
     assert does(mut q, [RACE_DROP_RELAY, 0, RACE_VIEW, UDP])
     q.closed(UDP, true, 4 * SEC)
     assert does(mut q, [RACE_DROP_UDP, 0, RACE_END, WHY_RELAY])
+}
+
+test "UDP that waits takes the place of a relay viewer that cannot log in" {
+    let r = offered()
+    r.tick(3 * SEC)
+    r.udp_open(3 * SEC)
+    r.relay_open()
+    let _ = does(mut r, [RACE_CLOSE, DIRECT, RACE_JOIN, 0, RACE_VIEW, RELAY])
+    let q = r
+    r.closed(RELAY, true, 4 * SEC)
+    assert does(mut r, [RACE_DROP_RELAY, 0, RACE_VIEW, UDP])
+    r.closed(UDP, true, 5 * SEC)
+    assert does(mut r, [RACE_DROP_UDP, 0, RACE_END, WHY_VIEWER])
+    // Not after a goodbye.
+    q.closed(RELAY, false, 4 * SEC)
+    assert does(mut q, [RACE_END, WHY_VIEWER])
 }
 
 test "a relay that fails is told only when UDP has failed too" {

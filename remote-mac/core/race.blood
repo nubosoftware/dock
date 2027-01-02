@@ -91,7 +91,8 @@ pub struct Race {
     /// The seat at the relay is kept for later, or in use.
     pub seated: u32
     pub joining: u32
-    /// The relay cannot be used: 1, or 2 when trying again makes no sense. Told only when nothing direct is left.
+    /// The relay cannot be used: 1, 2 when trying again makes no sense, or 3 when its viewer closed. Told only when nothing
+    /// direct is left.
     pub refused: u32
     pub random: u32
     /// When the head start and the wait for direct TCP end, and when to try again. 0 for never.
@@ -194,7 +195,7 @@ pub fn Race.udp_failed(mut r: Race, now_us: u64) {
 
 /// The session can move now.
 pub fn Race.may_move(mut r: Race, now_us: u64) {
-    if r.phase == CONNECTED && r.route == RELAY { r.use_udp(now_us) }
+    if r.phase == CONNECTED { r.use_udp(now_us) }
 }
 
 /// A viewer connected. The first one wins, and a later one over UDP takes the session from the relay.
@@ -239,6 +240,14 @@ pub fn Race.closed(mut r: Race, route: u32, may_return: bool, now_us: u64) {
         r.stays = 1
         r.drop_udp()
         if r.route == 0 || !may_return { r.fail(WHY_VIEWER, !may_return, now_us) }
+        return
+    }
+    // Then the UDP path that waits for the relay gets its turn.
+    if route == RELAY && may_return && r.udp == UDP_OPEN {
+        r.joining = 0
+        r.refused = 3
+        r.add(RACE_DROP_RELAY, 0)
+        r.use_udp(now_us)
         return
     }
     // A direct try that fails leaves the others, and the relay after them.
@@ -361,7 +370,7 @@ priv fn Race.go_on(mut r: Race, now_us: u64) {
     if r.phase != TRYING || r.tries_route(DIRECT) || r.tries_route(UDP) { return }
     if r.udp != 0 && (r.head_us != 0 || r.refused != 0) { return }
     if r.refused != 0 {
-        r.fail(WHY_RELAY, r.refused == 2, now_us)
+        r.fail(if r.refused == 3 { WHY_VIEWER } else { WHY_RELAY }, r.refused == 2, now_us)
         return
     }
     if r.seated == 0 { return }

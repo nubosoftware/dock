@@ -83,8 +83,8 @@ final class FileSource {
     /// Older ones stay for a while, because a paste of them may be running.
     func offer(_ id: UInt32, _ list: FileList, _ places: [String]) { offers.append(Offer(id: id, list: list, places: places)); if offers.count > 4 { offers.removeFirst() } }
     func withdraw() { offers = [] }
-    /// The other side has everything that was offered.
-    var taken: Bool { offers.allSatisfy { $0.sent >= $0.list.total } }
+    /// The other side has everything that was offered. What it asked for last may need a moment to get there.
+    var taken: Bool { offers.allSatisfy { $0.sent >= $0.list.total && nowUs() - $0.last > 2_000_000 } }
 
     var progress: String? {
         guard let o = offers.last(where: { $0.last > 0 && $0.sent < $0.list.total && nowUs() - $0.last < 3_000_000 }) else { return nil }
