@@ -139,23 +139,23 @@ server.standardOutput = out; out.fileHandleForReading.readabilityHandler = { h i
 try server.run(); wait(40) { log.contains("relay 127.0.0.1") }
 if !log.contains("relay 127.0.0.1") { print("FAIL the dev server did not start"); server.terminate(); exit(1) }
 final class Mem: Vault { var d: Data?; func load() throws -> Data? { d }; func save(_ x: Data) throws { d = x } }
-final class Mac { let trust = try! Trust(vault: Mem()), account: Account; var door: RelayHost, host: Host?, status = "", statuses: [String] = [], sessions = 0, connector: Connector?, pushes: [[String: Any]] = []
+final class Mac { let trust = try! Trust(vault: Mem()), account: Account; var door: RelayHost, host: Host?, status = "", statuses: [String] = [], sessions = 0, connector: Connector?, pushes: [[String: Any]] = [], slow = 0.0
   init() { account = Account(origin: origin, trust: trust); door = RelayHost(trust: trust); door.host = { [unowned self] in host }
     account.onPush = { [unowned self] m in pushes.append(m)
       switch m["type"] as? String {
       case "session.offer": door.offer(m, account: account)
       case "session.rejected": connector?.rejected(m)
-      case "session.signal": connector?.signal(m); door.signal(m)
+      case "session.signal": if slow > 0 { let c = connector; DispatchQueue.main.asyncAfter(deadline: .now() + slow) { c?.signal(m) } } else { connector?.signal(m) }; door.signal(m)
       default: break } }
     account.signIn(provider: "google") { u in URLSession(configuration: .ephemeral).dataTask(with: u).resume() }; wait(30) { self.account.state == .online || self.account.state == .signedOut } }
   func share(_ p: UInt16, bitrate: UInt32 = 30_000_000) { var o = Host.Options(identity: trust.identity, trusted: { [trust] in trust.viewer($0)?.name }, port: p, loopbackOnly: true, advertise: false, dryRunInput: true, bitrate: bitrate)
     o.makeSource = { q, _ in TestSource(queue: q, width: 1920, height: 1080) }; o.makePointer = { TestPointer() }
     let h = Host(o); h.onStatus = { s in DispatchQueue.main.async { self.status = s; self.statuses.append(s); if s.contains(" is connected (") { self.sessions += 1 } } }; try! h.start(); host = h; wait(8) { h.listeningPort != 0 } } }
-final class Try { var route: Route?, why: String?, frames = 0, lost = 0; let c: Connector; let started = Date(); var took = 0.0
+final class Try { var route: Route?, routes: [Route] = [], viewer: Viewer?, why: String?, frames = 0, lost = 0; let c: Connector; let started = Date(); var took = 0.0
   init(_ m: Mac, _ h: Mac, _ direct: NWEndpoint?, always: Bool = false) {
     c = Connector(to: Device(key: h.trust.identity.publicKey, name: "Host"), direct: { direct }, trust: m.trust, account: m.account, alwaysRelay: always); m.connector = c
     c.prepare = { [unowned self] v in v.onPicture = { [weak self] _, _ in DispatchQueue.main.async { self?.frames += 1 } } }
-    c.onConnected = { [unowned self] _, r in route = r; took = Date().timeIntervalSince(started) }; c.onEnd = { [unowned self] in why = $0 }; c.onLost = { [unowned self] _ in lost += 1; route = nil }; c.start() }
+    c.onConnected = { [unowned self] w, r in route = r; routes.append(r); viewer = w; took = Date().timeIntervalSince(started) }; c.onEnd = { [unowned self] in why = $0 }; c.onLost = { [unowned self] _ in lost += 1; route = nil }; c.start() }
   func settle(_ t: Double = 30, _ n: Int = 30) -> Try { wait(t) { self.why != nil || self.frames > n }; return self }
   var text: String { "\(route?.rawValue ?? "not connected"), \(frames) frames, lost \(lost)\(why.map { ", " + $0 } ?? "")" }
   func end(_ h: Mac) { c.cancel(); wait(10) { h.status.hasPrefix("Ready") } } }
@@ -233,6 +233,27 @@ let taken = viewers.map { $0.videoTaken() }.reduce(0, +), told = statuses.contai
 ok(t.route == .relay && t.frames > 30 && taken == 0 && counts().udp == c0.udp && told && viewers.count >= 2,
    "a forged fingerprint stops UDP video and falls back: \(t.text), \(taken) taken on video, statuses \(statuses)")
 t.end(h); Host.testForgesFingerprint = false
+// A path that takes longer than the head start: the relay comes first, and the session moves when the path is open.
+h.sessions = 0; h.statuses = []; v.slow = 4
+t = Try(v, h, nil); wait(8) { t.route == .relay && t.frames > 10 }
+let first = t.route, firstTook = t.took; wait(10) { t.route == .udp }; f0 = t.frames; wait(5) { t.frames > f0 + 60 }; wait(3) { h.status.contains("(Direct UDP)") }
+ok(first == .relay && firstTook < 5 && t.routes == [.relay, .udp] && t.lost == 0 && t.why == nil && t.frames > f0 + 60 && h.sessions == 2 && h.status.contains("(Direct UDP)"),
+   String(format: "a slow UDP path: the relay after %.2f s, UDP after %.2f s: ", firstTook, t.took) + "\(t.text), \(h.sessions) host sessions, \(h.status)")
+f0 = t.frames; wait(12) { false }
+ok(t.route == .udp && t.lost == 0 && t.frames > f0 + 200, "it stays there after the relay is gone: \(t.frames - f0) frames in 12 s, \(t.text)")
+t.end(h)
+// Not while a key is down. A move in between would let go of it on the other Mac.
+t = Try(v, h, nil); wait(8) { t.route == .relay && t.frames > 10 }
+var key = rd_Input(); key.kind = UInt32(IN_KEY_DOWN); key.code = 0; t.viewer?.send(key); wait(4) { false }
+let whileDown = t.routes; key.kind = UInt32(IN_KEY_UP); t.viewer?.send(key); wait(5) { t.route == .udp }
+ok(whileDown == [.relay] && t.routes == [.relay, .udp] && t.lost == 0, "no move while a key is down: \(whileDown), then \(t.routes), \(t.text)")
+t.end(h)
+// A path that fails its check must not cut the session again and again.
+Host.testForgesFingerprint = true
+t = Try(v, h, nil); wait(8) { t.route == .relay && t.frames > 10 }; wait(4) { t.lost > 0 }; wait(20) { t.route == .relay && t.frames > 10 }
+let cuts = t.lost; f0 = t.frames; wait(12) { false }
+ok(cuts <= 1 && t.lost == cuts && t.route == .relay && t.why == nil && t.frames > f0 + 200, "a move that fails is tried once: \(t.routes), \(t.text)")
+t.end(h); Host.testForgesFingerprint = false; v.slow = 0
 // A host that never sends its fingerprint, as one without the check would not: video stays on `control`.
 Host.testSendsNoFingerprint = true; c0 = counts()
 t = Try(v, h, nil).settle(); f0 = t.frames; wait(3) { t.frames > f0 + 30 }

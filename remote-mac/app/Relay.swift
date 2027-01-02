@@ -2,6 +2,7 @@
 // that it cannot read. The TLS connection between the two Macs, and its key check, are the same as for a direct one.
 import Foundation
 import Network
+import os
 
 /// Reads 192.168.1.20, 192.168.1.20:5000 or a name, as core/address.blood says.
 func parseAddress(_ text: String, defaultPort: UInt16) -> NWEndpoint? {
@@ -315,9 +316,14 @@ final class Connector {
     private var viewerWhy = "", directWhy: String?, relayWhy: String?
     /// The other Mac answered that it does not allow this one.
     private(set) var notAllowed = false
+    /// How long each path took, for finding out why a slower one was used. Without names and addresses.
+    private static let log = Logger(subsystem: "com.nubosoftware.dock", category: "connect")
+    private var began = nowUs()
+    private func note(_ what: String) { Self.log.notice("try \(self.race.tries), \((nowUs() - self.began) / 1000) ms: \(what, privacy: .public)") }
     /// Gets each viewer before it connects, so that nothing is missed.
     var prepare: (Viewer) -> Void = { _ in }
     var onStatus: (String) -> Void = { _ in }
+    /// Called again, without `onLost` before, when the session moved from the relay to UDP.
     var onConnected: (Viewer, Route) -> Void = { _, _ in }
     /// The connection was lost and is being made again.
     var onLost: (String) -> Void = { _ in }
@@ -330,6 +336,7 @@ final class Connector {
     }
 
     func start() {
+        began = nowUs()
         at[.direct] = alwaysRelay ? nil : direct()
         if at[.direct] != nil || !alwaysRelay && online { onStatus("Connecting to \(device.name)…") }
         rd_race_begin(&race, at[.direct] != nil ? 1 : 0, online ? 1 : 0, nowUs(), UInt32.random(in: 0...UInt32.max))
@@ -381,14 +388,27 @@ final class Connector {
         case RACE_JOIN: if let relay = seat?.relay { join(relay) }
         case RACE_CLOSE:
             if route == .direct { directWhy = "It did not answer directly." }
-            if let route { viewers.removeValue(forKey: route)?.close() }
+            // The user goes on over another route, so black screens and a virtual one stay.
+            if let route { note("\(route.rawValue) is closed"); viewers.removeValue(forKey: route)?.close(leaves: false) }
         case RACE_DROP_UDP:
             let p = rtc
             rtc = nil
             p?.close()
-        case RACE_WON: if let route, let v = viewers[route] { onConnected(v, route) }
+            if p != nil { note("the UDP path is closed") }
+        case RACE_DROP_RELAY:
+            let b = bridge
+            bridge = nil
+            b?.cancel()
+        case RACE_ASK:
+            viewers[.relay]?.calm { [weak self] yes in DispatchQueue.main.async {
+                guard let self, yes else { return }
+                rd_race_may_move(&self.race, nowUs())
+                self.run()
+            } }
+        case RACE_WON: if let route, let v = viewers[route] { note("\(route.rawValue) has the session"); onConnected(v, route) }
         case RACE_LOST:
             let why = reason(Int(id))
+            note("the session is lost")
             letGo()
             onLost(why)
         default:
@@ -418,6 +438,7 @@ final class Connector {
 
     private func view(_ e: NWEndpoint, _ r: Route) {
         let v = Viewer()
+        note("\(r.rawValue) logs in")
         viewers[r] = v
         prepare(v)
         guard viewers[r] === v else { return }
@@ -430,6 +451,7 @@ final class Connector {
             guard let self, self.viewers[r] === v else { return }
             self.viewers[r] = nil
             self.viewerWhy = why
+            self.note("\(r.rawValue) ended")
             if r == .direct { self.directWhy = why }
             if why == Viewer.checkFailed && self.route == nil { self.onStatus("\(why) Connecting through the relay…") }
             rd_race_closed(&self.race, r.number, v.mayReturn ? 1 : 0, nowUs())
@@ -441,6 +463,7 @@ final class Connector {
     /// The service, the relay or the other Mac said no.
     private func refused(_ code: String, joining: Bool = false) {
         relayWhy = code
+        note(joining ? "the relay failed" : "refused")
         let final: UInt32 = code == "not_trusted" || code == "not_found" ? 1 : 0
         if joining { rd_race_relay_failed(&race, final, nowUs()) } else { rd_race_refused(&race, final, nowUs()) }
         run()
@@ -459,6 +482,7 @@ final class Connector {
                 self.session = seat.session
                 guard seat.relay != nil else { return self.refused("no_relay") }
                 self.seat = seat
+                self.note("the server answered")
                 // No STUN servers means no UDP path: the relay is joined as soon as nothing direct is left.
                 self.stun = m["stun"] as? [String] ?? []
                 rd_race_seat(&self.race, self.stun.isEmpty ? 0 : 1, nowUs())
@@ -476,6 +500,7 @@ final class Connector {
         p.onFailed = { [weak self, weak p] _ in
             guard let self, let p, self.rtc === p else { return }
             self.rtc = nil
+            self.note("the UDP path failed")
             rd_race_udp_failed(&self.race, nowUs())
             self.run()
         }
@@ -484,6 +509,7 @@ final class Connector {
             p.bridgeControl { [weak self, weak p] local in
                 guard let self, let p, self.rtc === p else { return }
                 self.at[.udp] = local
+                self.note("the UDP path is open")
                 rd_race_udp_open(&self.race, nowUs())
                 self.run()
             }
@@ -499,6 +525,7 @@ final class Connector {
         b.join { [weak self] local in DispatchQueue.main.async {
             guard let self, self.bridge === b else { return }
             self.at[.relay] = local
+            self.note("the relay is open")
             rd_race_relay_open(&self.race)
             self.run()
         } }

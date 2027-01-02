@@ -16,6 +16,8 @@ final class Clipboard {
     var onSkip: (String) -> Void = { _ in }
     /// Something is still being read or sent.
     var busy: Bool { reading || !out.isEmpty || listing }
+    /// Nothing is on its way, and nobody can still ask for files that were copied in this session.
+    var quiet: Bool { !busy && later.isEmpty && coming.isEmpty && fetches.allSatisfy(\.over) && source.taken }
     /// A list of files was sent and is not on the other clipboard yet.
     private var listing = false
     private var fetches: [FileFetch] = [], shownProgress: String?

@@ -38,7 +38,7 @@ final class Viewer {
     private var coverState = CoverState(), onCover: (CoverState) -> Void = { _ in }
     /// Calls `f` now and after each change, on this viewer's queue.
     func watchCover(_ f: @escaping (CoverState) -> Void) { queue.async { self.onCover = f; f(self.coverState) } }
-    func setCover(_ on: Bool) { queue.async { if self.coverState.can { self.peer?.send(kind: MSG_COVER, flags: UInt32(on ? COVER_ON : COVER_OFF)) } } }
+    func setCover(_ on: Bool) { queue.async { if self.coverState.can { self.asked = nowUs(); self.peer?.send(kind: MSG_COVER, flags: UInt32(on ? COVER_ON : COVER_OFF)) } } }
     /// The host's virtual screen.
     struct ScreenState: Equatable { var can = false, on = false, failed = false }
     private var screenState = ScreenState(), onScreen: (ScreenState) -> Void = { _ in }
@@ -46,13 +46,23 @@ final class Viewer {
     /// In points, or nil for none.
     func setScreen(_ size: CGSize?, retina: Bool = true) {
         let id = size.map { UInt32(max(640, min(3840, $0.width))) << 16 | UInt32(max(400, min(2400, $0.height))) } ?? 0
-        queue.async { if self.screenState.can { self.peer?.send(kind: MSG_SCREEN, flags: retina ? 1 : 0, id: id) } }
+        queue.async { if self.screenState.can { self.asked = nowUs(); self.peer?.send(kind: MSG_SCREEN, flags: retina ? 1 : 0, id: id) } }
     }
     /// The host's lock screen. `wrong`: the last password did not unlock it. `untyped`: it could not be typed.
     struct LockState: Equatable { var can = false, locked = false, wrong = false, untyped = false }
     private var lockState = LockState(), onLock: (LockState) -> Void = { _ in }
     func watchLock(_ f: @escaping (LockState) -> Void) { queue.async { self.onLock = f; f(self.lockState) } }
-    func unlock(_ password: String) { queue.async { if self.lockState.can { self.peer?.send(kind: MSG_UNLOCK, body: Data(password.utf8)) } } }
+    func unlock(_ password: String) { queue.async { if self.lockState.can { self.asked = nowUs(); self.peer?.send(kind: MSG_UNLOCK, body: Data(password.utf8)) } } }
+    /// When the host was asked for black screens, a virtual one or to unlock, until it tells of a change. And when a key, a
+    /// button or the wheel was used last.
+    private var asked: UInt64 = 0, acted: UInt64 = 0
+    /// Whether the session can move to another connection now: what is on its way in this one may get lost. On this viewer's queue.
+    func calm(_ f: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            let now = nowUs(), free = held.keys_lo == 0 && held.keys_hi == 0 && held.buttons == 0 && heldBack == nil && now - acted > 1_000_000
+            f(peer != nil && free && (asked == 0 || now - asked > 5_000_000) && clipboard?.quiet != false)
+        }
+    }
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     /// False when the host ended the session on purpose.
     private(set) var mayReturn = true
@@ -177,10 +187,10 @@ final class Viewer {
         }
     }
 
-    /// `then` is called when whatever carries the connection may end too.
-    func close(then: @escaping () -> Void = {}) {
+    /// `then` is called when whatever carries the connection may end too. `leaves`: the user does not go on over another connection.
+    func close(leaves: Bool = true, then: @escaping () -> Void = {}) {
         queue.async { [self] in
-            guard let peer, coverState.on || screenState.on else { self.peer?.close(""); return then() }
+            guard let peer, leaves, coverState.on || screenState.on else { self.peer?.close(""); return then() }
             // The host need not wait for this Mac to come back.
             if coverState.on { peer.send(kind: MSG_COVER, flags: UInt32(COVER_LEAVE)) }
             if screenState.on { peer.send(kind: MSG_SCREEN) }
@@ -190,6 +200,7 @@ final class Viewer {
 
     func send(_ e: rd_Input) {
         queue.async { [self] in
+            if e.kind != IN_MOVE { acted = nowUs() }
             if e.kind == IN_KEY_DOWN && e.mods & UInt32(NSEvent.ModifierFlags.command.rawValue) != 0 { holdForClipboard() }
             inOrder { [self] in
                 var c = e
@@ -230,11 +241,11 @@ final class Viewer {
             hostDrags = p.drags != 0
             // A failure is told once, right after it was asked for.
             let s = CoverState(can: p.covers != 0, on: p.covered != 0, failed: p.cover_failed != 0)
-            if s != coverState { coverState = s; onCover(s) }
+            if s != coverState { asked = 0; coverState = s; onCover(s) }
             let l = LockState(can: p.unlocks != 0, locked: p.locked != 0, wrong: p.wrong != 0, untyped: p.untyped != 0)
-            if l != lockState { lockState = l; onLock(l) }
+            if l != lockState { asked = 0; lockState = l; onLock(l) }
             let v = ScreenState(can: p.screens != 0, on: p.screen_on != 0, failed: p.screen_failed != 0)
-            if v != screenState { screenState = v; onScreen(v) }
+            if v != screenState { asked = 0; screenState = v; onScreen(v) }
         case Int(MSG_SHAPE): if let (image, s) = readShape(body) { onShape(image, s) }
         default: break
         }
@@ -399,7 +410,7 @@ final class RemoteView: NSView {
     var onFirstPicture: (CGSize) -> Void = { _ in }
     var onResize: () -> Void = {}
     /// False after the connection was lost. A new connection gets a new view.
-    private var live = true
+    private(set) var live = true
 
     init(viewer: Viewer) {
         self.viewer = viewer
@@ -460,18 +471,20 @@ final class RemoteView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Runs on the decoder's thread. The layer's renderer takes frames from any thread.
+    /// The session moved here from `old`, which the user was looking at. Its picture stays until the first one comes, because
+    /// that may take a moment. Call it once this view is in the window.
+    func goesOn(from old: RemoteView) {
+        guard last == nil, let p = old.last else { return }
+        picture = old.picture
+        remoteCursor = old.remoteCursor
+        note.isHidden = true
+        // Not kept as the last one: a picture that came just now is then shown again over it.
+        enqueue(p)
+    }
+
+    /// Runs on the decoder's thread.
     private func show(_ image: CVPixelBuffer) {
-        var f: CMFormatDescription?, s: CMSampleBuffer?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image, formatDescriptionOut: &f)
-        guard let f else { return }
-        var t = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
-        CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image, formatDescription: f, sampleTiming: &t, sampleBufferOut: &s)
-        guard let s else { return }
-        if let a = CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: true) as? [NSMutableDictionary] { a.first?[kCMSampleAttachmentKey_DisplayImmediately] = true }
-        let r = video.sampleBufferRenderer
-        if r.status == .failed { r.flush() }
-        r.enqueue(s)
+        guard enqueue(image) else { return }
         let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
         DispatchQueue.main.async {
             self.last = image
@@ -479,6 +492,21 @@ final class RemoteView: NSView {
             self.showLastInWindow()
             if self.picture != size { self.picture = size; self.placePointer(); self.updateCursor() }
         }
+    }
+
+    /// The layer's renderer takes frames from any thread.
+    @discardableResult private func enqueue(_ image: CVPixelBuffer) -> Bool {
+        var f: CMFormatDescription?, s: CMSampleBuffer?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image, formatDescriptionOut: &f)
+        guard let f else { return false }
+        var t = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image, formatDescription: f, sampleTiming: &t, sampleBufferOut: &s)
+        guard let s else { return false }
+        if let a = CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: true) as? [NSMutableDictionary] { a.first?[kCMSampleAttachmentKey_DisplayImmediately] = true }
+        let r = video.sampleBufferRenderer
+        if r.status == .failed { r.flush() }
+        r.enqueue(s)
+        return true
     }
 
     /// The first picture can come before the window, and a still screen sends no second one.
