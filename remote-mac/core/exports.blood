@@ -143,3 +143,15 @@ pub fn sender_ack(mut s: rd.Sender, id: u32, frame_time_us: u64, now_us: u64) ->
 
 @export("rd_sender_lost")
 pub fn sender_lost(mut s: rd.Sender, now_us: u64) -> u32 { s.lost(now_us) }
+
+@export("rd_address")
+pub fn address(src: [u8], mut a: rd.Address) -> u32 { flag(rd.address(src, mut a)) }
+
+@export("rd_candidate")
+pub fn candidate(src: [u8]) -> u32 { rd.candidate(src) }
+
+@export("rd_fingerprint")
+pub fn fingerprint(sdp: [u8], mut out: [u8]) -> u32 { flag(rd.fingerprint(sdp, mut out)) }
+
+@export("rd_description")
+pub fn description(sdp: [u8], mut out: [u8]) -> u64 { rd.description(sdp, mut out) }

@@ -1,0 +1,173 @@
+namespace rd
+
+priv fn none() -> Address { Address { kind: 0, ip: 0, start: 0, len: 0, port: 0 } }
+
+priv fn is_ip(src: [u8], ip: u32, port: u32) -> bool {
+    let a = none()
+    address(src, mut a) && a.kind == 1 && a.ip == ip && a.port == port
+}
+
+priv fn is_name(src: [u8], len: u32, port: u32) -> bool {
+    let a = none()
+    address(src, mut a) && a.kind == 2 && a.start == 0 && a.len == len && a.port == port
+}
+
+priv fn refused(src: [u8]) -> bool {
+    let a = none()
+    !address(src, mut a) && a.kind == 0
+}
+
+test "an address with and without a port" {
+    assert is_ip(b"10.20.33.105", 0x0a14_2169, 0)
+    assert is_ip(b"10.20.33.105:5000", 0x0a14_2169, 5000)
+    assert is_ip(b"255.255.255.255:65535", 0xffff_ffff, 65535)
+    assert is_ip(b"192.168.001.020", 0xc0a8_0114, 0)
+}
+
+test "a colon or comma typed for a dot is understood" {
+    assert is_ip(b"10:20.33.105:64726", 0x0a14_2169, 64726)
+    assert is_ip(b"10:20.33.105", 0x0a14_2169, 0)
+    assert is_ip(b"10.20.33:105", 0x0a14_2169, 0)
+    assert is_ip(b"10,20,33,105", 0x0a14_2169, 0)
+    assert is_ip(b"10:20:33:105:80", 0x0a14_2169, 80)
+}
+
+test "names" {
+    assert is_name(b"mac.local", 9, 0)
+    assert is_name(b"my-mac.local:5000", 12, 5000)
+    assert is_name(b"1.2.3.x", 7, 0)
+}
+
+test "what is no address is refused" {
+    let list1: [[u8]] = [b"", b":", b"10.20.33", b"10.20.33.256", b"10.20.33.105.1", b"10..33.105", b"10.20.33.", b"1.2.3.4567"]
+    for s in list1 { assert refused(s) }
+    let list2: [[u8]] = [b"10.20.33.105:0", b"10.20.33.105:65536", b"10.20.33.105:", b"10.20.33.105:+80", b"10.20.33.105:99999999999"]
+    for s in list2 { assert refused(s) }
+    let list3: [[u8]] = [b"mac_1.local", b"mac local", b"mac.local:x", b"m\xc3\xa4c.local", b"mac.local\0", b"[::1]:80", b"1.2.3.4%en0"]
+    for s in list3 { assert refused(s) }
+}
+
+test "candidates" {
+    assert candidate(b"a=candidate:1 1 UDP 2114977791 192.168.1.20 50000 typ host") == 1
+    assert candidate(b"candidate:1 1 UDP 2114977791 192.168.1.20 50000 typ host") == 1
+    assert candidate(b"candidate:1  1 UDP 2114977791  192.168.1.20 50000 typ srflx raddr 0.0.0.0 rport 0") == 1
+    assert candidate(b"a=candidate:1 1 UDP 2114977791 2001:db8::1 50000 typ host") == 2
+    assert candidate(b"a=candidate:1 1 UDP 2114977791 mac.local 50000 typ host") == 2
+    assert candidate(b"a=candidate:1 1 UDP 2114977791 192.168.1 50000 typ host") == 2
+    let list4: [[u8]] = [b"", b"a=", b"a=candidate:", b"a=candidate:1 1 UDP 2114977791 192.168.1.20 50000 typ", b"b=candidate:1 1 UDP 1 192.168.1.20 50000 typ host"]
+    for s in list4 {
+        assert candidate(s) == 0
+    }
+}
+
+/// 00:01:…:1F, and the lines around it.
+priv const HEX: [u8] = b"00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1a:1b:1c:1d:1e:1f"
+
+/// Puts `pieces` one after the other. Returns the length.
+priv fn join(pieces: [[u8]], mut out: [u8]) -> u64 {
+    let n: u64 = 0
+    for p in pieces {
+        for i in 0..p.len() { out[n + i] = p[i] }
+        n += p.len()
+    }
+    n
+}
+
+priv fn print_of(pieces: [[u8]]) -> bool {
+    let b = [0u8; 1024]
+    let out = [0u8; 32]
+    let n = join(pieces, mut b)
+    if !fingerprint(b[0..n], mut out) { return false }
+    for i in 0..32u64 { if out[i].to_u64() != i { return false } }
+    true
+}
+
+test "the fingerprint of a description" {
+    assert print_of([b"v=0\r\na=fingerprint:sha-256 ", HEX, b"\r\nm=application\r\n"])
+    assert print_of([b"v=0\nA=Fingerprint:SHA-256   ", HEX, b"  "])
+}
+
+test "a description without exactly one good fingerprint is refused" {
+    assert !print_of([b"v=0\r\n"])
+    assert !print_of([b"a=fingerprint:sha-1 ", HEX])
+    assert !print_of([b"a=fingerprint:sha-256 ", HEX, b":20"])
+    assert !print_of([b"a=fingerprint:sha-256 ", HEX[3..95]])
+    assert !print_of([b"a=fingerprint:sha-256 ", HEX[0..94]])
+    assert !print_of([b"a=fingerprint:sha-256 ", HEX, b" more"])
+    assert !print_of([b"a=fingerprint:sha-256 +", HEX[1..95]])
+    assert !print_of([b"a=fingerprint:sha-256"])
+}
+
+test "a second fingerprint is found wherever it hides" {
+    let list5: [[u8]] = [b"\r\n", b"\n", b"\r", b"\r\nm=application\r\n", b"\r\n  ", b"\r\n\t"]
+    for between in list5 {
+        assert !print_of([b"a=fingerprint:sha-256 ", HEX, between, b"a=fingerprint:sha-256 ", HEX])
+        assert !print_of([b"a=fingerprint:sha-256 ", HEX, between, b"a=FINGERPRINT:sha-1 00"])
+    }
+    // Line ends that only some programs see, and a zero, which ends the text for libdatachannel.
+    let list6: [[u8]] = [b"\0", b"\x0b", b"\x0c", b"\xc2\x85", b"\xe2\x80\xa8"]
+    for between in list6 {
+        assert !print_of([b"a=fingerprint:sha-256 ", HEX, b"\r\n", between, b"a=fingerprint:sha-256 ", HEX])
+        assert !print_of([b"a=fingerprint:sha-256 ", HEX, b"\r\n", between])
+    }
+}
+
+priv fn becomes(pieces: [[u8]], want: [[u8]]) -> bool {
+    let b = [0u8; 1024]
+    let w = [0u8; 1024]
+    let out = [0u8; 2050]
+    let n = join(pieces, mut b)
+    let m = join(want, mut w)
+    if description(b[0..n], mut out) != m { return false }
+    for i in 0..m { if out[i] != w[i] { return false } }
+    true
+}
+
+test "a description keeps its IPv4 candidates only" {
+    assert becomes(
+        [b"v=0\r\na=fingerprint:sha-256 ", HEX, b"\r\na=candidate:1 1 UDP 1 192.168.1.20 5 typ host\r\na=candidate:2 1 UDP 1 2001:db8::1 5 typ host\r\na=candidate:3\r\na=end\r\n"],
+        [b"v=0\r\na=fingerprint:sha-256 ", HEX, b"\r\na=candidate:1 1 UDP 1 192.168.1.20 5 typ host\r\na=end\r\n"])
+}
+
+test "the lines of a description all end the same way" {
+    assert becomes([b"v=0\na=fingerprint:sha-256 ", HEX, b"\ra=x\r\n\r\na=y"], [b"v=0\r\na=fingerprint:sha-256 ", HEX, b"\r\na=x\r\n\r\na=y"])
+}
+
+test "a description without room, or a bad one, gives nothing" {
+    let b = [0u8; 256]
+    let out = [0u8; 2050]
+    let n = join([b"v=0\na=fingerprint:sha-256 ", HEX, b"\n"], mut b)
+    assert description(b[0..n], mut out) == n + 2
+    assert description(b[0..n], mut out[0..n]) == 0
+    assert description(b"v=0\r\n", mut out) == 0
+}
+
+test "whatever comes, nothing breaks, and what was accepted is accepted again" (seed: u64, mut random: std.Tape) {
+    let b = [0u8; 600]
+    let out = [0u8; 1202]
+    let again = [0u8; 2406]
+    let parts: [[u8]] = [b"a=fingerprint:sha-256 ", HEX, b"\r\n", b"\n", b"\r", b"a=candidate:1 1 UDP 1 192.168.1.20 5 typ host", b"a=candidate:1 1 UDP 1 ::1 5 typ host", b" ", b":", b"10.20.30.40", b"\0", b"a="]
+    for _ in 0..40 {
+        let n: u64 = 0
+        while n < 480 && random.pick(14) != 0 {
+            if random.pick(8) == 0 {
+                b[n] = random.pick(256).to_u8()
+                n += 1
+            } else {
+                let p = parts[random.pick(12)]
+                for i in 0..p.len() { b[n + i] = p[i] }
+                n += p.len()
+            }
+        }
+        let a = none()
+        if address(b[0..n], mut a) { assert a.start.to_u64() + a.len.to_u64() <= n && a.port <= 65535 }
+        assert candidate(b[0..n]) <= 2
+        let m = description(b[0..n], mut out)
+        let print = [0u8; 32]
+        if m > 0 {
+            assert fingerprint(out[0..m], mut print)
+            assert description(out[0..m], mut again) == m
+            for i in 0..m { assert out[i] == again[i] }
+        }
+    }
+}

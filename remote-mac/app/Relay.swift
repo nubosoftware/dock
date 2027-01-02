@@ -3,17 +3,14 @@
 import Foundation
 import Network
 
-/// Reads 192.168.1.20 or 192.168.1.20:5000. A colon or comma typed for a dot is understood when the result is a whole IPv4 address.
+/// Reads 192.168.1.20, 192.168.1.20:5000 or a name, as core/address.blood says.
 func parseAddress(_ text: String, defaultPort: UInt16) -> NWEndpoint? {
-    let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    func host(_ name: String) -> NWEndpoint.Host? {
-        let dotted = name.map { $0 == ":" || $0 == "," ? "." : String($0) }.joined()
-        if dotted.split(separator: ".", omittingEmptySubsequences: false).count == 4, let ip = IPv4Address(dotted) { return .ipv4(ip) }
-        guard name.contains(where: \.isLetter), name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }) else { return nil }
-        return .name(name, nil)
-    }
-    if let colon = t.lastIndex(of: ":"), let n = UInt16(t[t.index(after: colon)...]), n > 0, let h = host(String(t[..<colon])) { return .hostPort(host: h, port: NWEndpoint.Port(rawValue: n)!) }
-    return host(t).map { .hostPort(host: $0, port: NWEndpoint.Port(rawValue: defaultPort)!) }
+    let t = Array(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+    var a = rd_Address()
+    guard rd_address(t, t.count, &a) == 1 else { return nil }
+    let port = NWEndpoint.Port(rawValue: a.port == 0 ? defaultPort : UInt16(a.port))!
+    if a.kind == 1 { return IPv4Address(withUnsafeBytes(of: a.ip.bigEndian) { Data($0) }).map { .hostPort(host: .ipv4($0), port: port) } }
+    return .hostPort(host: .name(String(decoding: t[Int(a.start)..<Int(a.start + a.len)], as: UTF8.self), nil), port: port)
 }
 
 enum Route: String { case direct = "Direct", udp = "Direct UDP", relay = "Relay" }

@@ -130,10 +130,9 @@ final class RTCPath {
     func signal(_ data: [String: Any]) {
         guard !over, !opened else { return }
         if data["type"] != nil || data["sdp"] != nil {
-            // Exactly one fingerprint line, so that the one reported is the one DTLS checks: libdatachannel would take a
-            // media-level line over a session-level one, the last of several, and any hash.
+            // With exactly one fingerprint line, the one reported is the one DTLS checks.
             guard let type = data["type"] as? String, let sdp = data["sdp"] as? String, type == (role == .viewer ? "answer" : "offer"), !haveRemote,
-                  let theirs = Self.fingerprint(sdp), rtcSetRemoteDescription(pc, Self.ipv4Only(sdp), type) >= 0 else { return fail("bad signal") }
+                  let theirs = Self.fingerprint(sdp), let good = Self.checked(sdp), rtcSetRemoteDescription(pc, good, type) >= 0 else { return fail("bad signal") }
             haveRemote = true
             lock.lock(); remoteFingerprint = theirs; lock.unlock()
             // Setting the offer made the answer already, so these don't start a new offer.
@@ -141,8 +140,10 @@ final class RTCPath {
             let waiting = early; early = []
             for (c, m) in waiting where !over { add(c, m) }
         } else if data["candidate"] != nil {
-            guard let c = data["candidate"] as? String, let m = data["mid"] as? String, let v4 = Self.isIPv4(c) else { return fail("bad signal") }
-            guard v4 else { return }
+            guard let c = data["candidate"] as? String, let m = data["mid"] as? String else { return fail("bad signal") }
+            let kind = Self.candidate(c)
+            guard kind != 0 else { return fail("bad signal") }
+            guard kind == 1 else { return }
             if haveRemote { add(c, m) } else if early.count < 64 { early.append((c, m)) } else { fail("bad signal") }
         } else {
             fail("bad signal")
@@ -153,21 +154,7 @@ final class RTCPath {
 
     private func localDescription(_ sdp: String, _ type: String) { onSignal?(["type": type, "sdp": sdp]) }
 
-    private func localCandidate(_ c: String, _ m: String) { if Self.isIPv4(c) == true { onSignal?(["candidate": c, "mid": m]) } }
-
-    /// Whether a candidate's address is IPv4, or nil when it isn't a candidate.
-    static func isIPv4(_ c: String) -> Bool? {
-        let s = c.hasPrefix("a=") ? c.dropFirst(2) : Substring(c)
-        let f = s.split(separator: " ")
-        guard s.hasPrefix("candidate:"), f.count >= 8 else { return nil }
-        return IPv4Address(String(f[4])) != nil && f[4].allSatisfy { $0.isNumber || $0 == "." }
-    }
-
-    /// The description without its IPv6 candidates.
-    static func ipv4Only(_ sdp: String) -> String {
-        sdp.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .filter { !$0.hasPrefix("a=candidate:") || isIPv4(String($0)) == true }.joined(separator: "\r\n")
-    }
+    private func localCandidate(_ c: String, _ m: String) { if Self.candidate(c) == 1 { onSignal?(["candidate": c, "mid": m]) } }
 
     // MARK: State
 
@@ -247,20 +234,21 @@ final class RTCPath {
         return (l, r)
     }
 
-    /// The bytes of the description's `a=fingerprint:sha-256 AA:BB:...` line. Nil unless there is exactly one
-    /// `a=fingerprint:` line, at any level and with any hash, and it is a well-formed SHA-256 one.
-    static func fingerprint(_ sdp: String) -> Data? {
-        let lines = sdp.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.lowercased().hasPrefix("a=fingerprint:") }
-        guard lines.count == 1 else { return nil }
-        let f = lines[0].dropFirst("a=fingerprint:".count).split(separator: " ", omittingEmptySubsequences: true)
-        guard f.count == 2, f[0].lowercased() == "sha-256" else { return nil }
-        let hex = f[1].split(separator: ":", omittingEmptySubsequences: false)
-        guard hex.count == 32 else { return nil }
-        var d = Data()
-        for h in hex { guard h.count == 2, let b = UInt8(h, radix: 16) else { return nil }; d.append(b) }
-        return d
+    /// The bytes of the description's fingerprint, if it has exactly one and it is a SHA-256 one.
+    private static func fingerprint(_ sdp: String) -> Data? {
+        let s = Array(sdp.utf8)
+        var d = Data(count: 32)
+        return d.withUnsafeMutableBytes { rd_fingerprint(s, s.count, $0.bindMemory(to: UInt8.self).baseAddress, 32) } == 1 ? d : nil
     }
+    /// The other side's description without its IPv6 candidates, or nil when it is refused.
+    private static func checked(_ sdp: String) -> String? {
+        let s = Array(sdp.utf8)
+        var out = [UInt8](repeating: 0, count: s.count * 2 + 2)
+        let n = Int(rd_description(s, s.count, &out, out.count))
+        return n == 0 ? nil : String(decoding: out[..<n], as: UTF8.self)
+    }
+    /// 0 when it is no candidate, 1 when its address is IPv4, 2 when it is another one.
+    private static func candidate(_ c: String) -> UInt32 { let s = Array(c.utf8); return rd_candidate(s, s.count) }
 
     // MARK: The control bridge
 
