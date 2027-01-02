@@ -1,0 +1,574 @@
+namespace rd
+
+/// Takes every step there is now, and compares them with pairs of what and id.
+priv fn desk_does(mut d: Desk, want: [u32]) -> bool {
+    let s = Step { what: 0, id: 0 }
+    let i: u64 = 0
+    while d.next(mut s) {
+        if i + 2 > want.len() || s.what != want[i] || s.id != want[i + 1] { return false }
+        i += 2
+    }
+    i == want.len()
+}
+
+priv const KEEP: u64 = 30_000_000
+priv const SIZE: u32 = (1000 << 16) | 700
+
+/// Somebody is connected who may do everything.
+priv fn desk() -> Desk {
+    let d = Desk.start(true, true, KEEP)
+    d.begin()
+    let _ = desk_does(mut d, [DESK_TELL, 0])
+    d
+}
+
+/// The same with black screens.
+priv fn black() -> Desk {
+    let d = desk()
+    d.cover(COVER_ON)
+    d.covered(true, 0)
+    let _ = desk_does(mut d, [DESK_COVER, 0, DESK_TELL, 0])
+    d
+}
+
+/// The same with a virtual screen.
+priv fn virtual() -> Desk {
+    let d = desk()
+    d.screen(SIZE, true)
+    d.screen_done(true, 0)
+    let _ = desk_does(mut d, [DESK_SCREEN, SIZE, DESK_CAPTURE, 0, DESK_TELL, 0])
+    d
+}
+
+test "screens turn black once, and come back without a lock when the viewer says so" {
+    let d = desk()
+    d.cover(COVER_ON)
+    d.cover(COVER_ON)
+    assert desk_does(mut d, [DESK_COVER, 0]) && d.covered == 0
+    d.covered(true, 0)
+    assert desk_does(mut d, [DESK_TELL, 0]) && d.covered == 1 && d.due() == 0
+    d.cover(COVER_ON)
+    assert desk_does(mut d, [DESK_TELL, 0])
+    d.cover(COVER_OFF)
+    assert desk_does(mut d, [DESK_UNCOVER, 0, DESK_TELL, 0]) && d.covered == 0
+    d.cover(COVER_OFF)
+    assert desk_does(mut d, [DESK_TELL, 0])
+}
+
+test "the viewer that leaves locks the computer" {
+    let d = black()
+    d.cover(COVER_LEAVE)
+    assert desk_does(mut d, [DESK_UNCOVER, 1, DESK_TELL, 0])
+    d.cover(COVER_LEAVE)
+    d.cover(7)
+    assert desk_does(mut d, [])
+}
+
+test "screens that could not turn black, and trying again" {
+    let d = desk()
+    d.cover(COVER_ON)
+    d.covered(false, 0)
+    assert desk_does(mut d, [DESK_COVER, 0, DESK_TELL, 0]) && d.covered == 0 && d.cover_failed == 1
+    d.cover(COVER_ON)
+    assert d.cover_failed == 0 && desk_does(mut d, [DESK_COVER, 0])
+    d.covered(false, 0)
+    d.cover(COVER_OFF)
+    assert d.cover_failed == 0 && desk_does(mut d, [DESK_TELL, 0])
+}
+
+test "a screen that does not stay black locks the computer" {
+    let d = black()
+    d.cover_lost()
+    assert desk_does(mut d, [DESK_UNCOVER, 1, DESK_TELL, 0]) && d.cover_failed == 1
+    d.cover_lost()
+    assert desk_does(mut d, [])
+}
+
+test "black screens wait for a viewer whose connection was lost" {
+    let d = black()
+    d.end(5)
+    assert desk_does(mut d, []) && d.covered == 1 && d.due() == KEEP + 5 && !d.idle()
+    d.tick(KEEP + 4)
+    assert desk_does(mut d, [])
+    let e = d
+    d.tick(KEEP + 5)
+    assert desk_does(mut d, [DESK_UNCOVER, 1, DESK_TELL, 0]) && d.due() == 0 && d.idle()
+    e.begin()
+    assert e.due() == 0 && e.covered == 1
+    e.tick(KEEP + 5)
+    assert desk_does(mut e, [DESK_TELL, 0])
+}
+
+test "nobody comes back to a session that ended on purpose" {
+    let d = black()
+    d.leave()
+    d.end(5)
+    assert desk_does(mut d, [DESK_UNCOVER, 1, DESK_TELL, 0]) && d.due() == 0 && d.leaving == 0
+    d = virtual()
+    d.leave()
+    d.end(5)
+    assert desk_does(mut d, [DESK_NO_SCREEN, 0]) && d.due() == 0 && !d.idle()
+    d.screen_done(false, 6)
+    assert d.idle() && d.screen_failed == 0
+}
+
+test "somebody at the computer takes it back" {
+    let d = black()
+    d.take_back()
+    assert desk_does(mut d, [DESK_CLOSE, BYE_DISCONNECTED])
+    d.end(0)
+    assert desk_does(mut d, [DESK_UNCOVER, 1, DESK_TELL, 0])
+    d = black()
+    d.end(0)
+    d.take_back()
+    assert desk_does(mut d, [DESK_UNCOVER, 1, DESK_TELL, 0]) && d.due() == 0
+    d.take_back()
+    assert desk_does(mut d, [])
+}
+
+test "screens that are still turning black when they are no longer wanted" {
+    let d = desk()
+    d.cover(COVER_ON)
+    d.cover(COVER_OFF)
+    assert desk_does(mut d, [DESK_COVER, 0, DESK_TELL, 0])
+    d.covered(true, 0)
+    assert desk_does(mut d, [DESK_UNCOVER, 0, DESK_TELL, 0])
+    d.cover(COVER_ON)
+    d.cover(COVER_LEAVE)
+    // Turning them off as well does not take the lock away.
+    d.cover(COVER_OFF)
+    d.covered(true, 0)
+    assert desk_does(mut d, [DESK_COVER, 0, DESK_UNCOVER, 1, DESK_TELL, 0])
+    d.cover(COVER_ON)
+    d.cover(COVER_OFF)
+    d.cover(COVER_ON)
+    d.covered(true, 0)
+    assert desk_does(mut d, [DESK_COVER, 0, DESK_TELL, 0]) && d.covered == 1
+}
+
+test "sharing stops or the session ends while the screens are turning black" {
+    for how in 0..3u32 {
+        let d = desk()
+        d.cover(COVER_ON)
+        if how == 0 { d.stop() } else if how == 1 { d.leave() }
+        d.end(0)
+        assert desk_does(mut d, [DESK_COVER, 0]) && !d.idle()
+        d.covered(true, 9)
+        if how == 2 { assert desk_does(mut d, [DESK_TELL, 0]) && d.due() == KEEP + 9 } else {
+            assert desk_does(mut d, [DESK_UNCOVER, 1, DESK_TELL, 0]) && d.idle()
+        }
+    }
+}
+
+test "an answer that nobody waits for changes nothing" {
+    let d = desk()
+    d.covered(true, 0)
+    d.screen_done(true, 0)
+    d.screen_lost()
+    d.unlock_done(UNLOCK_WRONG)
+    assert desk_does(mut d, []) && d.covered == 0 && d.screen_on == 0 && d.unlocked == UNLOCK_OPEN
+}
+
+test "sizes that come while the screens change: only the newest counts" {
+    let d = desk()
+    d.screen(SIZE, true)
+    assert desk_does(mut d, [DESK_SCREEN, SIZE]) && d.retina == 1
+    d.screen(SIZE + 1, true)
+    d.screen(SIZE + 2, false)
+    assert desk_does(mut d, [])
+    d.screen_done(true, 0)
+    assert desk_does(mut d, [DESK_SCREEN, SIZE + 2]) && d.retina == 0
+    d.screen_done(true, 0)
+    assert desk_does(mut d, [DESK_CAPTURE, 0, DESK_TELL, 0]) && d.screen_on == 1
+    d.screen(0, false)
+    d.screen_done(true, 0)
+    assert desk_does(mut d, [DESK_NO_SCREEN, 0, DESK_CAPTURE, 0, DESK_TELL, 0]) && d.screen_on == 0 && d.screen_failed == 0
+    d.screen(0, false)
+    assert desk_does(mut d, [DESK_TELL, 0])
+}
+
+test "the smallest and the largest virtual screen" {
+    for (w, h, fits) in [(640u32, 400u32, true), (3840, 2400, true), (639, 400, false), (640, 399, false), (3841, 2400, false), (3840, 2401, false), (0, 700, false), (1000, 0, false)] {
+        let d = desk()
+        let size = (w << 16) | h
+        d.screen(size, false)
+        if fits { assert desk_does(mut d, [DESK_SCREEN, size]) } else {
+            assert desk_does(mut d, [DESK_TELL, 0]) && d.screen_failed == 1 && d.changing == 0
+        }
+    }
+}
+
+test "a virtual screen that fails, and one that macOS takes away" {
+    let d = desk()
+    d.screen(SIZE, false)
+    d.screen_done(false, 0)
+    assert desk_does(mut d, [DESK_SCREEN, SIZE, DESK_CAPTURE, 0, DESK_TELL, 0]) && d.screen_failed == 1 && d.screen_on == 0
+    d.screen(SIZE, false)
+    d.screen_done(true, 0)
+    assert d.screen_failed == 0 && desk_does(mut d, [DESK_SCREEN, SIZE, DESK_CAPTURE, 0, DESK_TELL, 0])
+    d.screen_lost()
+    assert desk_does(mut d, [DESK_TELL, 0]) && d.screen_on == 0
+}
+
+test "a virtual screen waits for a viewer whose connection was lost" {
+    let d = virtual()
+    d.end(5)
+    assert desk_does(mut d, []) && d.due() == KEEP + 5
+    d.tick(KEEP + 5)
+    assert desk_does(mut d, [DESK_NO_SCREEN, 0]) && d.due() == 0
+    d.screen_done(false, 0)
+    assert d.idle()
+    // Lost while it is made.
+    d = desk()
+    d.screen(SIZE, false)
+    d.end(0)
+    d.screen_done(true, 9)
+    assert desk_does(mut d, [DESK_SCREEN, SIZE, DESK_CAPTURE, 0, DESK_TELL, 0]) && d.due() == KEEP + 9
+    d.begin()
+    assert d.due() == 0 && d.screen_on == 1
+}
+
+test "sharing stops while a virtual screen is made or changed" {
+    for d in [desk(), virtual()] {
+        let x = d
+        x.screen(SIZE + 1, false)
+        x.stop()
+        x.end(0)
+        assert desk_does(mut x, [DESK_SCREEN, SIZE + 1])
+        x.screen_done(true, 0)
+        assert desk_does(mut x, [DESK_NO_SCREEN, 0])
+        x.screen_done(false, 0)
+        assert x.idle() && x.due() == 0
+    }
+}
+
+test "the earlier of two waits is first" {
+    let d = black()
+    d.screen(SIZE, false)
+    d.end(10)
+    d.screen_done(true, 20)
+    assert d.due() == KEEP + 10
+    d.tick(KEEP + 10)
+    assert d.covered == 0 && d.screen_on == 1 && d.due() == KEEP + 20
+    d.tick(KEEP + 20)
+    assert d.changing == 1 && d.due() == 0
+}
+
+test "a password is typed only into a locked computer, one at a time" {
+    let d = desk()
+    assert !d.unlock(false, true) && desk_does(mut d, [DESK_TELL, 0])
+    assert !d.unlock(false, false) && d.unlocked == UNLOCK_OPEN
+    assert !d.unlock(true, false) && d.unlocked == UNLOCK_UNTYPED
+    assert desk_does(mut d, [DESK_TELL, 0])
+    assert d.unlock(true, true) && d.unlocked == UNLOCK_OPEN
+    assert desk_does(mut d, [DESK_RELEASE, 0, DESK_TELL, 0])
+    assert !d.unlock(true, true) && !d.unlock(true, false) && desk_does(mut d, []) && d.unlocked == UNLOCK_OPEN
+    d.unlock_done(UNLOCK_WRONG)
+    assert d.unlocked == UNLOCK_WRONG && desk_does(mut d, [DESK_TELL, 0])
+    assert d.unlock(true, true)
+    d.end(0)
+    assert !d.idle()
+    d.unlock_done(UNLOCK_OPEN)
+    assert d.idle()
+}
+
+test "no input is played or kept while a password is typed" {
+    let d = desk()
+    d.drags = 1
+    assert d.drop(false)
+    let _ = d.unlock(true, true)
+    for k in 1..7u32 { assert d.input(k, 0) == 0 }
+    assert d.input(KEY_DOWN, 0) == 0 && d.press == desk().press
+    d.unlock_done(UNLOCK_OPEN)
+    assert d.input(KEY_DOWN, 0) == INPUT_KEEP
+    d.hand_done()
+    assert d.input(KEY_DOWN, 0) == INPUT_PLAY
+}
+
+test "a viewer that may only look changes nothing" {
+    let d = Desk.start(false, true, KEEP)
+    d.begin()
+    let _ = desk_does(mut d, [DESK_TELL, 0])
+    d.cover(COVER_ON)
+    d.screen(SIZE, false)
+    assert !d.unlock(true, true) && desk_does(mut d, []) && d.flags(true, false) == 0
+    d = Desk.start(true, false, KEEP)
+    d.begin()
+    let _ = desk_does(mut d, [DESK_TELL, 0])
+    d.screen(SIZE, false)
+    assert desk_does(mut d, []) && d.flags(false, false) & 256 == 0
+}
+
+test "the viewer is told what there is" {
+    let d = black()
+    d.screen(SIZE, false)
+    d.screen_done(true, 0)
+    let s = PingState { drags: 0, covers: 0, covered: 0, cover_failed: 0, unlocks: 0, locked: 0, wrong: 0, untyped: 0, screens: 0, screen_on: 0, screen_failed: 0 }
+    ping_state(d.flags(false, true), mut s)
+    assert s.drags == 1 && s.covers == 1 && s.covered == 1 && s.cover_failed == 0 && s.unlocks == 1 && s.locked == 0
+    assert s.screens == 1 && s.screen_on == 1 && s.screen_failed == 0
+    d.cover_lost()
+    d.screen(1, false)
+    let _ = d.unlock(true, true)
+    d.unlock_done(UNLOCK_WRONG)
+    ping_state(d.flags(true, false), mut s)
+    assert s.drags == 0 && s.covered == 0 && s.cover_failed == 1 && s.locked == 1 && s.wrong == 1 && s.untyped == 0 && s.screen_failed == 1
+    let _ = d.unlock(true, false)
+    ping_state(d.flags(true, false), mut s)
+    assert s.wrong == 0 && s.untyped == 1
+    // The next viewer does not hear how it went for this one.
+    d.end(0)
+    d.begin()
+    ping_state(d.flags(true, false), mut s)
+    assert s.cover_failed == 0 && s.screen_failed == 0 && s.untyped == 0
+}
+
+test "the files of a drag go to the viewer that holds the button" {
+    let d = desk()
+    assert d.input(BUTTON_DOWN, 0) == INPUT_PLAY && d.input(MOVE, 0) == INPUT_PLAY && d.looked(true) == 0
+    d.drags = 1
+    assert d.input(BUTTON_DOWN, 1) == INPUT_PLAY && d.input(MOVE, 0) == INPUT_PLAY
+    assert d.input(BUTTON_DOWN, 0) == INPUT_PLAY | INPUT_PRESSED
+    assert d.input(MOVE, 0) == INPUT_PLAY | INPUT_LOOK && d.input(KEY_DOWN, 0) == INPUT_PLAY
+    assert d.looked(false) == 0
+    let p = d.looked(true)
+    assert p != 0 && d.input(MOVE, 0) == INPUT_PLAY && d.looked(true) == 0
+    assert !d.hand_over(8, true)
+    d.listed(p, 8)
+    assert !d.hand_over(9, true) && !d.hand_over(8, false) && d.hand_over(8, true)
+    assert !d.hand_over(8, true) && d.input(MOVE, 0) == INPUT_KEEP
+    d.hand_done()
+    assert !d.hand_over(8, true)
+}
+
+test "a list that comes after the drag is over belongs to nothing" {
+    for how in 0..4u32 {
+        let d = desk()
+        d.drags = 1
+        let _ = d.input(BUTTON_DOWN, 0)
+        let p = d.looked(true)
+        match how {
+            0 => { let _ = d.input(BUTTON_UP, 0) },
+            1 => { let _ = d.input(BUTTON_DOWN, 0) },
+            2 => { d.end(0) },
+            _ => {},
+        }
+        d.listed(p, 8)
+        assert d.hand_over(8, true) == (how == 3)
+    }
+}
+
+test "the drag clipboard is looked at twenty times" {
+    let d = desk()
+    d.drags = 1
+    let _ = d.input(BUTTON_DOWN, 0)
+    for _ in 0..20 {
+        assert d.input(MOVE, 0) == INPUT_PLAY | INPUT_LOOK
+        assert d.looked(false) == 0
+    }
+    assert d.input(MOVE, 0) == INPUT_PLAY && d.looked(true) == 0
+}
+
+test "one drop at a time, and not while a button is held" {
+    let d = desk()
+    assert !d.drop(true) && d.drop(false) && !d.drop(false)
+    d.hand_done()
+    assert d.drop(false)
+}
+
+test "nothing of one viewer is left for the next" {
+    let d = desk()
+    d.end(0)
+    // Disconnect was clicked when nobody was there any more.
+    d.leave()
+    d.begin()
+    assert d.drags == 0 && d.input(BUTTON_DOWN, 0) == INPUT_PLAY
+    d.cover(COVER_ON)
+    d.covered(true, 0)
+    d.drags = 1
+    d.end(5)
+    assert d.due() == KEEP + 5
+    d.begin()
+    assert d.input(BUTTON_DOWN, 0) == INPUT_PLAY
+}
+
+test "the computer is not idle while the screens change" {
+    let d = desk()
+    d.screen(SIZE, false)
+    d.end(0)
+    assert !d.idle() && d.screen_on == 0
+    // The wait begins when the change is over.
+    d = virtual()
+    d.screen(SIZE + 1, false)
+    d.end(0)
+    assert d.screen_on == 1 && d.due() == 0
+    d.screen_done(true, 7)
+    assert d.due() == KEEP + 7
+}
+
+test "a size that waited keeps its kind of pixels" {
+    let d = desk()
+    d.screen(SIZE, false)
+    d.screen(SIZE + 1, true)
+    d.screen_done(true, 0)
+    assert d.size == SIZE + 1 && d.retina == 1
+}
+
+test "a drag does not leave while the host drops something" {
+    let d = desk()
+    d.drags = 1
+    let _ = d.input(BUTTON_DOWN, 0)
+    d.listed(d.looked(true), 8)
+    assert d.drop(false) && !d.hand_over(8, true)
+    d.hand_done()
+    assert d.hand_over(8, true)
+}
+
+test "how a password did is told only to the viewer that sent it" {
+    for asks in [false, true] {
+        for result in 0..3u32 {
+            let d = desk()
+            assert d.unlock(true, true)
+            d.end(0)
+            d.begin()
+            // This one is not typed, so its viewer must not think that it was wrong.
+            if asks { assert !d.unlock(true, true) }
+            d.unlock_done(result)
+            assert d.unlocked == (if asks { UNLOCK_UNTYPED } else { UNLOCK_OPEN })
+            assert d.unlock(true, true)
+            d.unlock_done(UNLOCK_WRONG)
+            assert d.unlocked == UNLOCK_WRONG
+        }
+    }
+}
+
+test "nothing is dropped while a password is typed" {
+    let d = desk()
+    let _ = d.unlock(true, true)
+    assert !d.drop(false)
+    d.unlock_done(UNLOCK_OPEN)
+    assert d.drop(false)
+}
+
+/// Plays macOS and both people. What is black or virtual there is only what the steps did.
+test "whatever happens, the computer never stays open, black or changed" (seed: u64, mut random: std.Tape) {
+    for _ in 0..30 {
+        let d = Desk.start(true, true, 1_000)
+        let now: u64 = 1
+        let peer = false
+        let sharing = true
+        let covering = false
+        let dark = false
+        // The viewer asked for the screens to come back, and for nothing else since.
+        let shown = false
+        let changing = false
+        let extra = false
+        let capture = false
+        let typing = false
+        let hand = false
+        let closed = false
+        for _ in 0..80 {
+            let s = Step { what: 0, id: 0 }
+            assert d.decided <= 6
+            while d.next(mut s) {
+                match s.what {
+                    DESK_TELL => {},
+                    DESK_COVER => {
+                        assert !covering && !dark
+                        covering = true
+                    },
+                    DESK_UNCOVER => {
+                        assert dark && (s.id == 1 || shown)
+                        dark = false
+                    },
+                    DESK_SCREEN | DESK_NO_SCREEN => {
+                        assert !changing && (s.what == DESK_SCREEN || extra)
+                        changing = true
+                        capture = false
+                    },
+                    DESK_CAPTURE => {
+                        assert !changing
+                        capture = peer
+                    },
+                    DESK_CLOSE => { closed = true },
+                    DESK_RELEASE => { assert d.unlocking == 1 },
+                    _ => { assert false },
+                }
+            }
+            if closed {
+                closed = false
+                peer = false
+                capture = false
+                d.end(now)
+                continue
+            }
+            assert (d.covered != 0) == dark || covering
+            assert d.due() == 0 || !peer
+            // Nothing stays when nobody can come back.
+            if !sharing && !peer && !covering && !changing { assert !dark && !extra && d.due() == 0 }
+            if !peer && dark { assert d.due() != 0 || covering }
+            assert !typing || d.input(KEY_DOWN, 4) == 0
+            now += random.pick(600)
+            match random.pick(16) {
+                0 => { if !peer && sharing {
+                    peer = true
+                    capture = !changing
+                    d.begin()
+                } },
+                1 => { if peer {
+                    if random.pick(2) == 0 { d.leave() }
+                    peer = false
+                    capture = false
+                    d.end(now)
+                } },
+                2 | 3 => { if peer {
+                    shown = false
+                    d.cover(COVER_ON)
+                } },
+                4 => { if peer {
+                    shown = true
+                    d.cover(COVER_OFF)
+                } },
+                5 => { if peer && random.pick(3) == 0 {
+                    shown = false
+                    d.cover(COVER_LEAVE)
+                } },
+                6 | 7 => { if covering {
+                    covering = false
+                    dark = random.pick(4) != 0
+                    d.covered(dark, now)
+                } },
+                8 => { if dark { if random.pick(2) == 0 { d.cover_lost() } else { d.take_back() } } },
+                9 | 10 => { if peer { d.screen(if random.pick(3) == 0 { 0 } else { SIZE + random.pick(9).to_u32() }, random.pick(2) == 0) } },
+                11 | 12 => { if changing {
+                    changing = false
+                    extra = d.size != 0 && random.pick(4) != 0
+                    d.screen_done(extra, now)
+                } },
+                13 => { if extra && !changing && random.pick(3) == 0 {
+                    extra = false
+                    d.screen_lost()
+                } },
+                14 => { if typing {
+                    typing = false
+                    d.unlock_done(random.pick(3).to_u32())
+                } else if peer { typing = d.unlock(random.pick(3) != 0, random.pick(3) != 0) } },
+                _ => {
+                    if hand {
+                        hand = false
+                        d.hand_done()
+                    } else if peer { hand = d.drop(random.pick(2) == 0) }
+                    if random.pick(8) == 0 && sharing {
+                        sharing = false
+                        d.stop()
+                    }
+                },
+            }
+            if d.due() != 0 && now >= d.due() {
+                d.tick(now)
+                // Otherwise the caller's timer would fire again and again.
+                assert d.due() == 0 || d.due() > now
+            }
+        }
+    }
+}

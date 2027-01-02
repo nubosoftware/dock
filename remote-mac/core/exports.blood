@@ -159,9 +159,6 @@ pub fn offers_taken(o: rd.Offers, now_us: u64) -> u32 { flag(o.taken(now_us)) }
 @export("rd_offers_sending")
 pub fn offers_sending(o: rd.Offers, now_us: u64, mut s: rd.Sending) -> u32 { flag(o.sending(now_us, mut s)) }
 
-@export("rd_ping_flags")
-pub fn ping_flags(s: rd.PingState) -> u32 { rd.ping_flags(s) }
-
 @export("rd_ping_state")
 pub fn ping_state(flags: u32, mut s: rd.PingState) { rd.ping_state(flags, mut s) }
 
@@ -284,3 +281,78 @@ pub fn answer_udp_ended(mut a: rd.Answer) -> u32 { flag(a.udp_ended()) }
 
 @export("rd_answer_over")
 pub fn answer_over(a: rd.Answer) -> u32 { flag(a.over()) }
+
+@export("rd_desk_start")
+pub fn desk_start(may: u32, screens: u32, keep_us: u64, mut d: rd.Desk) { d = rd.Desk.start(may != 0, screens != 0, keep_us) }
+
+@export("rd_desk_begin")
+pub fn desk_begin(mut d: rd.Desk) { d.begin() }
+
+@export("rd_desk_leave")
+pub fn desk_leave(mut d: rd.Desk) { d.leave() }
+
+@export("rd_desk_end")
+pub fn desk_end(mut d: rd.Desk, now_us: u64) { d.end(now_us) }
+
+@export("rd_desk_stop")
+pub fn desk_stop(mut d: rd.Desk) { d.stop() }
+
+@export("rd_desk_idle")
+pub fn desk_idle(d: rd.Desk) -> u32 { flag(d.idle()) }
+
+@export("rd_desk_cover")
+pub fn desk_cover(mut d: rd.Desk, what: u32) { d.cover(what) }
+
+@export("rd_desk_covered")
+pub fn desk_covered(mut d: rd.Desk, ok: u32, now_us: u64) { d.covered(ok != 0, now_us) }
+
+@export("rd_desk_cover_lost")
+pub fn desk_cover_lost(mut d: rd.Desk) { d.cover_lost() }
+
+@export("rd_desk_take_back")
+pub fn desk_take_back(mut d: rd.Desk) { d.take_back() }
+
+@export("rd_desk_screen")
+pub fn desk_screen(mut d: rd.Desk, size: u32, retina: u32) { d.screen(size, retina != 0) }
+
+@export("rd_desk_screen_done")
+pub fn desk_screen_done(mut d: rd.Desk, on: u32, now_us: u64) { d.screen_done(on != 0, now_us) }
+
+@export("rd_desk_screen_lost")
+pub fn desk_screen_lost(mut d: rd.Desk) { d.screen_lost() }
+
+@export("rd_desk_unlock")
+pub fn desk_unlock(mut d: rd.Desk, locked: u32, fits: u32) -> u32 { flag(d.unlock(locked != 0, fits != 0)) }
+
+@export("rd_desk_unlock_done")
+pub fn desk_unlock_done(mut d: rd.Desk, result: u32) { d.unlock_done(result) }
+
+@export("rd_desk_input")
+pub fn desk_input(mut d: rd.Desk, kind: u32, code: u32) -> u32 { d.input(kind, code) }
+
+@export("rd_desk_looked")
+pub fn desk_looked(mut d: rd.Desk, files: u32) -> u32 { d.looked(files != 0) }
+
+@export("rd_desk_listed")
+pub fn desk_listed(mut d: rd.Desk, press: u32, id: u32) { d.listed(press, id) }
+
+@export("rd_desk_hand_over")
+pub fn desk_hand_over(mut d: rd.Desk, id: u32, held: u32) -> u32 { flag(d.hand_over(id, held != 0)) }
+
+@export("rd_desk_drop")
+pub fn desk_drop(mut d: rd.Desk, held: u32) -> u32 { flag(d.drop(held != 0)) }
+
+@export("rd_desk_hand_done")
+pub fn desk_hand_done(mut d: rd.Desk) { d.hand_done() }
+
+@export("rd_desk_flags")
+pub fn desk_flags(d: rd.Desk, locked: u32, drags: u32) -> u32 { d.flags(locked != 0, drags != 0) }
+
+@export("rd_desk_due")
+pub fn desk_due(d: rd.Desk) -> u64 { d.due() }
+
+@export("rd_desk_tick")
+pub fn desk_tick(mut d: rd.Desk, now_us: u64) { d.tick(now_us) }
+
+@export("rd_desk_next")
+pub fn desk_next(mut d: rd.Desk, mut s: rd.Step) -> u32 { flag(d.next(mut s)) }

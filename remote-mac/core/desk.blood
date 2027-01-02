@@ -1,0 +1,394 @@
+/// The host's side of a session: black screens, the virtual screen, the lock screen, and which input and drags count. They wait
+/// for each other, and for a viewer whose connection was lost. The caller changes the screens, types and captures; this only
+/// knows how far it is.
+namespace rd
+
+/// What to do. `id` is in brackets. Tell the viewer how things are, with `flags`.
+pub const DESK_TELL: u32 = 1
+/// Make the screens black, then call `covered`.
+pub const DESK_COVER: u32 = 2
+/// Bring the screens back (1: lock the computer first).
+pub const DESK_UNCOVER: u32 = 3
+/// Stop the capture, show a virtual screen (size) with `retina`, then call `screen_done`.
+pub const DESK_SCREEN: u32 = 4
+/// Stop the capture, take the virtual screen away, then call `screen_done`.
+pub const DESK_NO_SCREEN: u32 = 5
+/// Capture again, if somebody is connected.
+pub const DESK_CAPTURE: u32 = 6
+/// End the session (reason).
+pub const DESK_CLOSE: u32 = 7
+/// Let go of all keys and buttons.
+pub const DESK_RELEASE: u32 = 8
+
+/// Flags of COVER.
+pub const COVER_OFF: u32 = 0
+pub const COVER_ON: u32 = 1
+pub const COVER_LEAVE: u32 = 2
+
+/// How a try to unlock ended.
+pub const UNLOCK_OPEN: u32 = 0
+pub const UNLOCK_WRONG: u32 = 1
+pub const UNLOCK_UNTYPED: u32 = 2
+
+/// What `input` says, as bits. 0: drop it.
+pub const INPUT_PLAY: u32 = 1
+/// Keep it until `hand_done`, then give it to `input` again.
+pub const INPUT_KEEP: u32 = 2
+/// A drag may begin with this: remember the state of the drag clipboard.
+pub const INPUT_PRESSED: u32 = 4
+/// If the drag clipboard has changed since then, call `looked`.
+pub const INPUT_LOOK: u32 = 8
+
+/// What happens to black screens as soon as they are there.
+priv const STAY: u32 = 0
+priv const SHOW: u32 = 1
+priv const LOCK: u32 = 2
+
+/// How often to look for files at the drag clipboard. Programs may fill it a moment after it changed.
+priv const LOOKS: u32 = 20
+
+@repr(C) @derive(Copy)
+pub struct Desk {
+    /// Steps that were decided and not taken yet.
+    pub steps: [Step; 8]
+    pub decided: u32
+    /// The viewer may control this computer, and it can have a virtual screen.
+    pub may: u32
+    pub screens: u32
+    /// Sharing is on, and somebody is connected.
+    pub sharing: u32
+    pub peer: u32
+    /// The session ends on purpose, so nobody comes back to black screens.
+    pub leaving: u32
+    /// The screens are being made black, and what happens then.
+    pub covering: u32
+    pub then: u32
+    pub covered: u32
+    pub cover_failed: u32
+    /// The virtual screen is being changed to `size`, or taken away with 0.
+    pub changing: u32
+    pub size: u32
+    pub retina: u32
+    pub screen_on: u32
+    pub screen_failed: u32
+    /// The newest size that was asked for meanwhile.
+    pub again: u32
+    pub again_size: u32
+    pub again_retina: u32
+    /// The password is being typed.
+    pub unlocking: u32
+    pub unlocked: u32
+    /// The password is from a viewer before this one: 1, or 2 when this one has sent one meanwhile, which is not typed.
+    pub foreign: u32
+    /// The caller moves the pointer itself, for a drop or a drag.
+    pub hand: u32
+    /// The viewer can take files that are dragged here.
+    pub drags: u32
+    /// Counts the times that the left button went down or up.
+    pub press: u32
+    pub looks: u32
+    /// The list that was sent for this drag.
+    pub has_list: u32
+    pub list: u32
+    /// How long a viewer may take to come back, and when black screens and the virtual one go. 0 for never.
+    pub keep_us: u64
+    pub cover_us: u64
+    pub screen_us: u64
+}
+
+pub fn Desk.start(may: bool, screens: bool, keep_us: u64) -> Desk {
+    Desk {
+        steps: [Step { what: 0, id: 0 }; 8], decided: 0, may: one(may), screens: one(screens), sharing: 1, peer: 0, leaving: 0,
+        covering: 0, then: STAY, covered: 0, cover_failed: 0, changing: 0, size: 0, retina: 0, screen_on: 0, screen_failed: 0,
+        again: 0, again_size: 0, again_retina: 0, unlocking: 0, unlocked: UNLOCK_OPEN, foreign: 0, hand: 0, drags: 0, press: 0, looks: 0,
+        has_list: 0, list: 0, keep_us: keep_us, cover_us: 0, screen_us: 0,
+    }
+}
+
+priv fn one(x: bool) -> u32 { if x { 1 } else { 0 } }
+
+/// Somebody is connected. Black screens and a virtual one from before stay.
+pub fn Desk.begin(mut d: Desk) {
+    d.peer = 1
+    d.leaving = 0
+    d.cover_failed = 0
+    d.screen_failed = 0
+    d.unlocked = UNLOCK_OPEN
+    d.foreign = d.unlocking
+    d.cover_us = 0
+    d.screen_us = 0
+    d.drags = 0
+    d.forget_drag()
+    d.add(DESK_TELL, 0)
+}
+
+/// The session ends next, and on purpose.
+pub fn Desk.leave(mut d: Desk) { d.leaving = 1 }
+
+/// The session is over.
+pub fn Desk.end(mut d: Desk, now_us: u64) {
+    let gone = d.leaving != 0 || d.sharing == 0
+    d.peer = 0
+    d.leaving = 0
+    d.forget_drag()
+    if gone { d.clear() } else {
+        if d.covered != 0 { d.cover_us = now_us + d.keep_us }
+        if d.screen_on != 0 && d.changing == 0 { d.screen_us = now_us + d.keep_us }
+    }
+}
+
+/// Sharing was turned off.
+pub fn Desk.stop(mut d: Desk) {
+    d.sharing = 0
+    d.clear()
+}
+
+/// Nothing stays, also what is only being made now.
+priv fn Desk.clear(mut d: Desk) {
+    if d.covered != 0 { d.uncover(true) } else if d.covering != 0 { d.then = LOCK }
+    if d.changing != 0 || d.screen_on != 0 { d.change(0, 0) }
+}
+
+/// Nobody is connected, and nobody may come back to black screens or a virtual one.
+pub fn Desk.idle(d: Desk) -> bool { d.peer == 0 && d.covered == 0 && d.covering == 0 && d.screen_on == 0 && d.changing == 0 && d.unlocking == 0 }
+
+/// COVER from the viewer.
+pub fn Desk.cover(mut d: Desk, what: u32) {
+    if d.may == 0 || d.peer == 0 { return }
+    match what {
+        COVER_ON => {
+            d.cover_failed = 0
+            d.then = STAY
+            if d.covered != 0 { d.add(DESK_TELL, 0) } else if d.covering == 0 {
+                d.covering = 1
+                d.add(DESK_COVER, 0)
+            }
+        },
+        COVER_OFF => {
+            d.cover_failed = 0
+            if d.covered != 0 { d.uncover(false) } else {
+                // A lock that was decided stays.
+                if d.covering != 0 && d.then == STAY { d.then = SHOW }
+                d.add(DESK_TELL, 0)
+            }
+        },
+        COVER_LEAVE => { if d.covered != 0 { d.uncover(true) } else if d.covering != 0 { d.then = LOCK } },
+        _ => {},
+    }
+}
+
+/// The screens are black, or that was not possible.
+pub fn Desk.covered(mut d: Desk, ok: bool, now_us: u64) {
+    if d.covering == 0 { return }
+    d.covering = 0
+    d.covered = one(ok)
+    d.cover_failed = one(!ok)
+    d.add(DESK_TELL, 0)
+    if !ok { return }
+    if d.then != STAY { d.uncover(d.then == LOCK) } else if d.peer == 0 { d.cover_us = now_us + d.keep_us }
+}
+
+/// A screen does not stay black.
+pub fn Desk.cover_lost(mut d: Desk) {
+    if d.covered == 0 { return }
+    d.cover_failed = 1
+    d.uncover(true)
+}
+
+/// Somebody at this computer wants it back.
+pub fn Desk.take_back(mut d: Desk) {
+    if d.covered == 0 { return }
+    if d.peer == 0 { d.uncover(true) } else {
+        d.leaving = 1
+        d.add(DESK_CLOSE, BYE_DISCONNECTED)
+    }
+}
+
+priv fn Desk.uncover(mut d: Desk, lock: bool) {
+    d.covered = 0
+    d.cover_us = 0
+    d.add(DESK_UNCOVER, one(lock))
+    d.add(DESK_TELL, 0)
+}
+
+/// SCREEN from the viewer: width and height in points, 16 bits each, or 0 for none.
+pub fn Desk.screen(mut d: Desk, size: u32, retina: bool) {
+    if d.may == 0 || d.screens == 0 || d.peer == 0 { return }
+    d.change(size, one(retina))
+}
+
+/// Changes wait for each other.
+priv fn Desk.change(mut d: Desk, size: u32, retina: u32) {
+    d.screen_us = 0
+    if d.changing != 0 {
+        d.again = 1
+        d.again_size = size
+        d.again_retina = retina
+        return
+    }
+    d.screen_failed = 0
+    let w = size >> 16
+    let h = size & 0xffff
+    if size != 0 && (w < 640 || w > 3840 || h < 400 || h > 2400) { d.screen_failed = 1 } else if size != 0 || d.screen_on != 0 {
+        d.changing = 1
+        d.size = size
+        d.retina = retina
+        d.add(if size != 0 { DESK_SCREEN } else { DESK_NO_SCREEN }, size)
+        return
+    }
+    d.add(DESK_TELL, 0)
+}
+
+/// The change is over. `on`: the virtual screen is there.
+pub fn Desk.screen_done(mut d: Desk, on: bool, now_us: u64) {
+    if d.changing == 0 { return }
+    d.changing = 0
+    d.screen_on = one(on && d.size != 0)
+    d.screen_failed = one(!on && d.size != 0)
+    if d.again != 0 {
+        d.again = 0
+        d.change(d.again_size, d.again_retina)
+        if d.changing != 0 { return }
+    }
+    d.add(DESK_CAPTURE, 0)
+    d.add(DESK_TELL, 0)
+    if d.screen_on != 0 && d.peer == 0 { d.screen_us = now_us + d.keep_us }
+}
+
+/// macOS took the virtual screen away.
+pub fn Desk.screen_lost(mut d: Desk) {
+    if d.screen_on == 0 { return }
+    d.screen_on = 0
+    d.screen_us = 0
+    d.add(DESK_TELL, 0)
+}
+
+/// The viewer sent a password. `locked`: this computer is. `fits`: it is text that can be typed. True when it should be typed, after
+/// the steps, and `unlock_done` called then. The password itself does not come here.
+pub fn Desk.unlock(mut d: Desk, locked: bool, fits: bool) -> bool {
+    if d.may == 0 || d.peer == 0 { return false }
+    if d.unlocking != 0 {
+        if d.foreign != 0 { d.foreign = 2 }
+        return false
+    }
+    d.unlocked = if locked && !fits { UNLOCK_UNTYPED } else { UNLOCK_OPEN }
+    let types = locked && fits
+    if types {
+        d.unlocking = 1
+        d.add(DESK_RELEASE, 0)
+    }
+    d.add(DESK_TELL, 0)
+    types
+}
+
+/// A viewer that hears of a wrong password forgets the one it has saved, so it must be its own.
+pub fn Desk.unlock_done(mut d: Desk, result: u32) {
+    if d.unlocking == 0 { return }
+    d.unlocking = 0
+    d.unlocked = match d.foreign {
+        0 => result,
+        1 => UNLOCK_OPEN,
+        _ => UNLOCK_UNTYPED,
+    }
+    d.foreign = 0
+    d.add(DESK_TELL, 0)
+}
+
+/// What to do with input of this kind and key or button.
+pub fn Desk.input(mut d: Desk, kind: u32, code: u32) -> u32 {
+    // Not kept for later either: it may be the password, typed by hand, and the lock screen may be gone by then.
+    if d.unlocking != 0 { return 0 }
+    if d.hand != 0 { return INPUT_KEEP }
+    if d.drags == 0 { return INPUT_PLAY }
+    if code == 0 && (kind == BUTTON_DOWN || kind == BUTTON_UP) {
+        d.forget_drag()
+        if kind == BUTTON_UP { return INPUT_PLAY }
+        d.looks = LOOKS
+        return INPUT_PLAY | INPUT_PRESSED
+    }
+    if kind == MOVE && d.looks > 0 { INPUT_PLAY | INPUT_LOOK } else { INPUT_PLAY }
+}
+
+priv fn Desk.forget_drag(mut d: Desk) {
+    d.press = if d.press == 0xffff_ffff { 1 } else { d.press + 1 }
+    d.looks = 0
+    d.has_list = 0
+}
+
+/// The drag clipboard has changed. With `files`, their list should be sent, and then `listed` called with the number that this
+/// gives. Otherwise 0.
+pub fn Desk.looked(mut d: Desk, files: bool) -> u32 {
+    if d.looks == 0 { return 0 }
+    d.looks -= 1
+    if !files { return 0 }
+    d.looks = 0
+    d.press
+}
+
+/// The list of the drag that `looked` gave as `press` was sent as `id`.
+pub fn Desk.listed(mut d: Desk, press: u32, id: u32) {
+    if press != d.press { return }
+    d.has_list = 1
+    d.list = id
+}
+
+/// DRAG from the viewer: its computer goes on with the files of list `id`. `held`: a left button is down here for it. True when the
+/// drag here should end now; call `hand_done` then.
+pub fn Desk.hand_over(mut d: Desk, id: u32, held: bool) -> bool {
+    if d.has_list == 0 || id != d.list || !held || d.hand != 0 { return false }
+    d.looks = 0
+    d.has_list = 0
+    d.hand = 1
+    true
+}
+
+/// Whether files can be dropped here now. `held`: somebody holds a button. Not while a password is typed: a click could take it
+/// out of its field. Call `hand_done` then.
+pub fn Desk.drop(mut d: Desk, held: bool) -> bool {
+    if held || d.hand != 0 || d.unlocking != 0 { return false }
+    d.hand = 1
+    true
+}
+
+pub fn Desk.hand_done(mut d: Desk) { d.hand = 0 }
+
+/// The flags of PING. `locked`: this computer is. `drags`: files can be dropped here.
+pub fn Desk.flags(d: Desk, locked: bool, drags: bool) -> u32 {
+    ping_flags(PingState {
+        drags: one(drags), covers: d.may, covered: d.covered, cover_failed: d.cover_failed, unlocks: d.may, locked: one(locked),
+        wrong: one(d.unlocked == UNLOCK_WRONG), untyped: one(d.unlocked == UNLOCK_UNTYPED), screens: d.may & d.screens,
+        screen_on: d.screen_on, screen_failed: d.screen_failed,
+    })
+}
+
+/// When to call `tick`, or 0.
+pub fn Desk.due(d: Desk) -> u64 {
+    if d.cover_us == 0 || (d.screen_us != 0 && d.screen_us < d.cover_us) { d.screen_us } else { d.cover_us }
+}
+
+/// Nobody came back in time.
+pub fn Desk.tick(mut d: Desk, now_us: u64) {
+    if d.cover_us != 0 && now_us >= d.cover_us { d.uncover(true) }
+    if d.screen_us != 0 && now_us >= d.screen_us { d.change(0, 0) }
+}
+
+/// The next step. Call it until it is false, after every event.
+pub fn Desk.next(mut d: Desk, mut s: Step) -> bool {
+    if d.decided == 0 { return false }
+    s = d.steps[0]
+    d.decided -= 1
+    for i in 0..d.decided.to_u64() { d.steps[i] = d.steps[i + 1] }
+    true
+}
+
+/// The viewer is told once, after everything else: `flags` has all of it then.
+priv fn Desk.add(mut d: Desk, what: u32, id: u32) {
+    let n = d.decided.to_u64()
+    let told = n > 0 && d.steps[n - 1].what == DESK_TELL
+    if told && what == DESK_TELL { return }
+    if told {
+        d.steps[n - 1] = Step { what: what, id: id }
+        d.steps[n] = Step { what: DESK_TELL, id: 0 }
+    } else { d.steps[n] = Step { what: what, id: id } }
+    d.decided += 1
+}
