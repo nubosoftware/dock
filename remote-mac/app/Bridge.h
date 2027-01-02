@@ -14,6 +14,10 @@ enum { PART_BAD = 0, PART_WRITE = 1, PART_LOST = 2, PART_IGNORE = 3 };
 enum { FETCH_PROMISED = 0, FETCH_RUNNING = 1, FETCH_ENDING = 2, FETCH_DONE = 3, FETCH_FAILED = 4 };
 // What `rd_copied` found, the same as in core/clip.blood.
 enum { COPIED_CONTENTS = 1, COPIED_FILES = 2, COPIED_DROP = 3, COPIED_DRAG = 4 };
+// What `rd_desk_next` and `rd_desk_input` say, and how unlocking ended, the same as in core/desk.blood.
+enum { DESK_TELL = 1, DESK_COVER = 2, DESK_UNCOVER = 3, DESK_SCREEN = 4, DESK_NO_SCREEN = 5, DESK_CAPTURE = 6, DESK_CLOSE = 7, DESK_RELEASE = 8 };
+enum { INPUT_PLAY = 1, INPUT_KEEP = 2, INPUT_PRESSED = 4, INPUT_LOOK = 8 };
+enum { UNLOCK_OPEN = 0, UNLOCK_WRONG = 1, UNLOCK_UNTYPED = 2 };
 // Flags of COVER.
 enum { COVER_OFF = 0, COVER_ON = 1, COVER_LEAVE = 2 };
 enum { IN_MOVE = 1, IN_BUTTON_DOWN = 2, IN_BUTTON_UP = 3, IN_KEY_DOWN = 4, IN_KEY_UP = 5, IN_SCROLL = 6 };

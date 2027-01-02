@@ -9,8 +9,8 @@ final class Mem: Vault { var d: Data?; func load() throws -> Data? { d }; func s
 func wait(_ t: Double, _ f: () -> Bool) { let e = Date().addingTimeInterval(t > 1 ? t * 4 : t); while !f() && Date() < e { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) } }
 func pause(_ s: Double) { let e = Date().addingTimeInterval(s); while Date() < e { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } }
 final class Fake: ScreenCover {
-    var onWayOut: () -> Void = {}, onFail: () -> Void = {}, works = true, black = false, log: [String] = []
-    func cover(_ done: @escaping (Bool) -> Void) { DispatchQueue.main.async { self.black = self.works; self.log.append("cover"); done(self.works) } }
+    var onWayOut: () -> Void = {}, onFail: () -> Void = {}, works = true, black = false, hold = 0.0, log: [String] = []
+    func cover(_ done: @escaping (Bool) -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + hold) { self.black = self.works; self.log.append("cover"); done(self.works) } }
     func uncover(lock: Bool, _ done: @escaping (Bool) -> Void) { DispatchQueue.main.async { self.black = false; self.log.append(lock ? "lock" : "show"); done(true) } }
 }
 let ht = try Trust(vault: Mem()), vt = try Trust(vault: Mem()); try ht.add(viewer: Device(key: vt.identity.publicKey, name: "One"))
@@ -45,6 +45,11 @@ fake.works = true; a.v.setCover(true); wait(3) { a.s.on }; ok(a.s == .init(can: 
 fake.onFail(); wait(3) { a.s.failed }; ok(a.s.failed && !a.s.on && fake.log == ["lock"], "a screen that does not stay black: locked, and the viewer knows"); fake.log = []
 a.v.setCover(true); wait(3) { a.s.on }; h.disconnect(); wait(2) { !fake.black }; ok(fake.log == ["cover", "lock"], "locked when disconnected there"); fake.log = []
 a = See(47221); wait(3) { a.s.can }; a.v.setCover(true); wait(3) { a.s.on }; t = Date(); h.stop(); wait(2) { !fake.black }; ok(fake.log == ["cover", "lock"] && Date().timeIntervalSince(t) < 1, "locked when sharing stops"); fake.log = []
+// Asked for, and no longer wanted before the screens are black. The app drops its host as soon as sharing stops.
+h = host(47223); a = See(47223); wait(3) { a.s.can }; fake.hold = 0.3
+a.v.setCover(true); a.v.setCover(false); wait(3) { fake.log.count == 2 }; ok(fake.log == ["cover", "show"] && !fake.black, "turned off while they turn black: shown again"); fake.log = []
+a.v.setCover(true); pause(0.1); a.v.close(); wait(2) { fake.log.count == 2 }; ok(fake.log == ["cover", "lock"] && !fake.black, "the viewer leaves meanwhile: locked"); wait(2) { a.why != nil }; fake.log = []
+a = See(47223); wait(3) { a.s.can }; a.v.setCover(true); pause(0.1); h.stop(); h = host(47224); wait(2) { fake.log.count == 2 }; ok(fake.log == ["cover", "lock"] && !fake.black, "sharing stops meanwhile: locked"); fake.log = []; fake.hold = 0; h.stop()
 h = host(47222, control: false); a = See(47222); pause(0.5); ok(a.up && !a.s.can, "not offered to a viewer that may only look"); a.v.setCover(true); pause(0.3); ok(fake.log.isEmpty, "nor done"); h.stop()
 
 print("--- whose input is blocked")

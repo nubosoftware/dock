@@ -306,12 +306,12 @@ final class Host {
     private var alive = rd_Alive(), beat: DispatchSourceTimer?
     private var peer: Peer?, peerKey: Data?
     private let hand = HostDrag()
-    /// Dropped files that wait for their turn. While the host moves the pointer itself, the viewer's input waits in `waitingInput`.
-    private var drops: [([URL], rd_Spot)] = [], waitingInput: [rd_Input]?, handBusy = false
-    /// The viewer's version can take part in dragging files.
-    private var viewerDrags = false
-    /// The drag clipboard when the button went down, how often to look at it yet, and the list that was sent for this drag.
-    private var dragSeen = 0, dragLooks = 0, dragList: UInt32?, press = 0
+    /// Decides when the screens change, and which input and drags count.
+    private var desk = rd_Desk(), deskTimer: DispatchWorkItem?
+    /// Dropped files that wait for their turn, and input that waits while the host moves the pointer itself.
+    private var drops: [([URL], rd_Spot)] = [], waitingInput: [rd_Input] = []
+    /// The drag clipboard when the button went down.
+    private var dragSeen = 0
     /// Local ports that lead to the relay or to a UDP path, and which.
     private var relayPorts: [UInt16: Lane] = [:]
     private struct Lane { let route: Route; weak var path: RTCPath? }
@@ -321,13 +321,7 @@ final class Host {
     private var lossTimer: DispatchSourceTimer?
     /// Why this side ended the session, shown with "Ready" afterwards.
     private var endNote: String?
-    private var cover: ScreenCover?, covered = false, coverFailed = false, coverWait: DispatchWorkItem?
-    /// The virtual screen. Changes wait for each other: `extraNext` is the newest size asked for meanwhile.
-    private var extra: ExtraScreen?, extraOn = false, extraFailed = false, extraBusy = false, extraNext: (size: UInt32, retina: Bool)?, extraWait: DispatchWorkItem?
-    /// While the password is typed, nothing else is. `unlocked` is how the last try ended.
-    private var unlocking = false, unlocked = UnlockResult.open
-    /// The session ends on purpose, so nobody comes back to black screens.
-    private var leaving = false
+    private var cover: ScreenCover?, extra: ExtraScreen?
     private var udpFrames = 0, controlFrames = 0, keyRequests = 0
     private var source: FrameSource?
     private var pointer: PointerSource?
@@ -346,7 +340,10 @@ final class Host {
     private(set) var latencies: [UInt32] = []
     private(set) var frames = 0, skipped = 0
 
-    init(_ o: Options) { options = o; input = InputPlayer(dryRun: o.dryRunInput); encoder.lowLatency = o.lowLatency }
+    init(_ o: Options) {
+        options = o; input = InputPlayer(dryRun: o.dryRunInput); encoder.lowLatency = o.lowLatency
+        rd_desk_start(o.allowControl ? 1 : 0, o.makeScreen == nil ? 0 : 1, UInt64(o.coverSeconds * 1_000_000), &desk)
+    }
 
     func start() throws {
         let trusted = options.trusted
@@ -370,13 +367,13 @@ final class Host {
         queue.sync {
             door?.close(); door = nil
             peer?.close("", bye: Int(BYE_STOPPED))
-            if covered { uncover(lock: true) }
-            if extraOn { setScreen(0, false) }
+            rd_desk_stop(&desk)
+            run()
         }
     }
 
     /// Nobody is connected, and nobody may come back to black screens or a virtual one.
-    private var idle: Bool { peer == nil && !covered && !extraOn && !extraBusy && !unlocking }
+    private var idle: Bool { peer == nil && rd_desk_idle(&desk) == 1 }
     var isIdle: Bool { queue.sync { idle } }
     /// Before the app restarts: in one step, so that nobody connects in between.
     func closeIfIdle() -> Bool {
@@ -394,18 +391,15 @@ final class Host {
     func relayEnded(_ from: UInt16) { queue.async { self.relayPorts[from] = nil } }
 
     /// Ends the session of a Mac that is no longer trusted.
-    func dismiss(_ key: Data) { queue.async { if self.peerKey == key { self.leaving = true; self.peer?.close("", bye: Int(BYE_REMOVED)) } } }
+    func dismiss(_ key: Data) { queue.async { if self.peerKey == key { rd_desk_leave(&self.desk); self.peer?.close("", bye: Int(BYE_REMOVED)) } } }
     /// Asked for on this Mac.
-    func disconnect() { queue.async { self.leaving = true; self.peer?.close("", bye: Int(BYE_DISCONNECTED)) } }
+    func disconnect() { queue.async { rd_desk_leave(&self.desk); self.peer?.close("", bye: Int(BYE_DISCONNECTED)) } }
 
     private func begin(_ p: Peer, key: Data, name: String) {
         generation += 1
         peer = p; peerKey = key
-        leaving = false; coverFailed = false; unlocked = .open
-        coverWait?.cancel(); coverWait = nil
-        extraWait?.cancel(); extraWait = nil; extraFailed = false
+        rd_desk_begin(&desk)
         udpPath = nil; videoChannel = nil; lossTimer?.cancel(); lossTimer = nil; endNote = nil
-        viewerDrags = false; dragLooks = 0; dragList = nil
         latest = nil; loggedUs = 0
         rd_sender_start(options.bitrate, &sender)
         p.onMessage = { [weak self] h, body in self?.handle(h, body) }
@@ -422,13 +416,13 @@ final class Host {
             if route == .udp { udpPath = lane.path }
         }
         sendFingerprints()
-        ping()
+        run()
         onStatus("\(name) is connected (\(route.rawValue))\(options.allowControl ? " and can control this Mac" : " and can see this screen").")
     }
 
     /// Not while the screens change: the capture would fail and end the session.
     private func startSource() {
-        guard peer != nil, source == nil, !extraBusy else { return }
+        guard peer != nil, source == nil, desk.changing == 0 else { return }
         let s = options.makeSource(queue, pointer == nil)
         s.onFrame = { [weak self] b, t in self?.offer(b, t) }
         // It may come on any queue, and late, when another source has taken its place.
@@ -458,119 +452,74 @@ final class Host {
         pointerTimer?.cancel(); pointerTimer = nil; pointer = nil
         encoder.stop()
         latest = nil; rd_sender_forget(&sender)
-        drops = []; dragLooks = 0; dragList = nil; press += 1
-        if waitingInput != nil { waitingInput = [] }
+        drops = []; waitingInput = []
         input.releaseAll()
         if door != nil { onStatus("Ready. Nobody is connected." + (endNote.map { " " + $0 } ?? "")) }
         endNote = nil
-        if covered { if leaving || door == nil { uncover(lock: true) } else { waitCovered() } }
-        if extraOn { if leaving || door == nil { setScreen(0, false) } else { waitScreen() } }
-        leaving = false
+        rd_desk_end(&desk, nowUs())
+        run()
     }
 
-    // The virtual screen
+    // The screens
 
-    private func setScreen(_ size: UInt32, _ retina: Bool) {
-        guard options.allowControl, let make = options.makeScreen else { return }
-        if extraBusy { extraNext = (size, retina); return }
-        let w = Int(size >> 16), h = Int(size & 0xffff)
-        extraFailed = false
-        if size == 0 && !extraOn { return ping() }
-        guard size == 0 || (640...3840).contains(w) && (400...2400).contains(h) else { extraFailed = true; return ping() }
-        let e = extra ?? make()
-        extra = e
-        e.onEnd = { [weak self] in self?.queue.async { if let self, self.extraOn { self.extraOn = false; self.ping() } } }
-        extraBusy = true
-        pauseSource()
-        let done = { [weak self] (on: Bool) in self?.queue.async {
+    /// After each event: does what was decided, and comes back when the time matters. A step may cause the next event, whose steps
+    /// then follow.
+    private func run() {
+        var s = rd_Step()
+        while rd_desk_next(&desk, &s) == 1 { act(Int(s.what), s.id) }
+        deskTimer?.cancel(); deskTimer = nil
+        let due = rd_desk_due(&desk), now = nowUs()
+        guard due > 0 else { return }
+        let w = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.extraBusy = false; self.extraOn = on; self.extraFailed = !on && size != 0
-            if let n = self.extraNext { self.extraNext = nil; self.setScreen(n.size, n.retina); if self.extraBusy { return } }
-            self.startSource()
-            self.ping()
-            if self.extraOn && self.peer == nil { self.waitScreen() }
-        } }
-        if size == 0 { e.hide { done(false) } } else { e.show(width: w, height: h, retina: retina) { ok in done(ok) } }
+            rd_desk_tick(&self.desk, nowUs())
+            self.run()
+        }
+        deskTimer = w
+        queue.asyncAfter(deadline: .now() + .microseconds(due > now ? Int(due - now) : 0), execute: w)
     }
 
-    /// As with black screens: the viewer may come back.
-    private func waitScreen() {
-        let w = DispatchWorkItem { [weak self] in if let self, self.extraOn { self.setScreen(0, false) } }
-        extraWait?.cancel(); extraWait = w
-        queue.asyncAfter(deadline: .now() + (door == nil ? 0 : options.coverSeconds), execute: w)
-    }
+    /// From any thread.
+    private func heard(_ f: @escaping (inout rd_Desk) -> Void) { queue.async { f(&self.desk); self.run() } }
 
-    // Black screens
-
-    private func setCover(_ flags: UInt32) {
-        guard options.allowControl else { return }
-        switch Int(flags) {
-        case Int(COVER_ON):
-            coverFailed = false
-            if covered { return ping() }
+    private func act(_ what: Int, _ id: UInt32) {
+        switch what {
+        case DESK_TELL: ping()
+        case DESK_COVER:
             let c = cover ?? options.makeCover()
             cover = c
             // Somebody at this Mac wants it back.
-            c.onWayOut = { [weak self] in self?.queue.async { self?.takeBack() } }
-            c.onFail = { [weak self] in self?.queue.async { if let self, self.covered { self.coverFailed = true; self.uncover(lock: true) } } }
-            c.cover { [weak self] ok in self?.queue.async {
-                guard let self else { return }
-                self.covered = ok; self.coverFailed = !ok
-                self.ping()
-                if ok && self.peer == nil { self.waitCovered() }
-            } }
-        case Int(COVER_OFF): coverFailed = false; if covered { uncover(lock: false) } else { ping() }
-        case Int(COVER_LEAVE): if covered { uncover(lock: true) }
+            c.onWayOut = { [weak self] in self?.heard { rd_desk_take_back(&$0) } }
+            c.onFail = { [weak self] in self?.heard { rd_desk_cover_lost(&$0) } }
+            // Keeps this host until the answer, also when sharing has stopped: nobody else would bring the screens back.
+            c.cover { [self] ok in heard { rd_desk_covered(&$0, ok ? 1 : 0, nowUs()) } }
+        case DESK_UNCOVER: cover?.uncover(lock: id == 1) { [weak self] ok in if !ok { self?.onStatus("This Mac could not be locked after its screen was black.") } }
+        case DESK_SCREEN, DESK_NO_SCREEN:
+            pauseSource()
+            let done = { [self] (on: Bool) -> Void in heard { rd_desk_screen_done(&$0, on ? 1 : 0, nowUs()) } }
+            guard let e = extra ?? options.makeScreen?() else { return done(false) }
+            extra = e
+            e.onEnd = { [weak self] in self?.heard { rd_desk_screen_lost(&$0) } }
+            if what == DESK_SCREEN { e.show(width: Int(id >> 16), height: Int(id & 0xffff), retina: desk.retina == 1, done) } else { e.hide { done(false) } }
+        case DESK_CAPTURE: startSource()
+        case DESK_CLOSE: peer?.close("", bye: Int(id))
+        case DESK_RELEASE: input.releaseAll()
         default: break
         }
     }
 
-    private func uncover(lock: Bool) {
-        covered = false
-        coverWait?.cancel(); coverWait = nil
-        cover?.uncover(lock: lock) { [weak self] ok in if !ok { self?.onStatus("This Mac could not be locked after its screen was black.") } }
-        ping()
-    }
-
-    private func waitCovered() {
-        let w = DispatchWorkItem { [weak self] in if let self, self.covered { self.uncover(lock: true) } }
-        coverWait?.cancel(); coverWait = w
-        queue.asyncAfter(deadline: .now() + options.coverSeconds, execute: w)
-    }
-
-    private func takeBack() {
-        guard covered else { return }
-        leaving = true
-        if let peer { peer.close("", bye: Int(BYE_DISCONNECTED)) } else { uncover(lock: true) }
-    }
-
     /// Types the password into this Mac's lock screen.
     private func unlock(_ body: Data) {
-        guard options.allowControl, !unlocking else { return }
-        unlocked = .open
-        guard options.opener.isLocked else { return ping() }
-        guard let password = String(data: body, encoding: .utf8), !password.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { unlocked = .untyped; return ping() }
-        unlocking = true
-        input.releaseAll()
-        ping()
-        options.opener.unlock(password) { [weak self] r in self?.queue.async {
-            guard let self else { return }
-            self.unlocking = false; self.unlocked = r
-            self.ping()
-        } }
+        let password = String(data: body, encoding: .utf8) ?? "\0"
+        let types = rd_desk_unlock(&desk, options.opener.isLocked ? 1 : 0, password.unicodeScalars.contains { $0.properties.generalCategory == .control } ? 0 : 1) == 1
+        run()
+        if types { options.opener.unlock(password) { [weak self] r in self?.heard { rd_desk_unlock_done(&$0, UInt32(r == .wrong ? UNLOCK_WRONG : r == .untyped ? UNLOCK_UNTYPED : UNLOCK_OPEN)) } } }
     }
 
     /// Before the app quits, because the screens come back with it.
-    func lockIfCovered() { if queue.sync(execute: { covered }) { _ = ScreenLock.lock() } }
+    func lockIfCovered() { if queue.sync(execute: { desk.covered == 1 }) { _ = ScreenLock.lock() } }
 
-    private func ping() {
-        func n(_ b: Bool) -> UInt32 { b ? 1 : 0 }
-        let may = options.allowControl
-        var s = rd_PingState(drags: n(clipboard != nil), covers: n(may), covered: n(covered), cover_failed: n(coverFailed),
-                             unlocks: n(may), locked: n(may && options.opener.isLocked), wrong: n(unlocked == .wrong), untyped: n(unlocked == .untyped),
-                             screens: n(may && options.makeScreen != nil), screen_on: n(extraOn), screen_failed: n(extraFailed))
-        peer?.send(kind: MSG_PING, flags: rd_ping_flags(&s))
-    }
+    private func ping() { peer?.send(kind: MSG_PING, flags: rd_desk_flags(&desk, options.allowControl && options.opener.isLocked ? 1 : 0, clipboard == nil ? 0 : 1)) }
 
     private func startClipboard(_ p: Peer) {
         guard let board = options.clipboard, options.allowControl else { return }
@@ -590,21 +539,20 @@ final class Host {
     // Dragging files
 
     private func play(_ e: rd_Input) {
-        // Not kept for later either: it may be the password, typed by hand, and the lock screen may be gone by then.
-        if unlocking { return }
-        if waitingInput != nil { waitingInput?.append(e); return }
+        let what = Int(rd_desk_input(&desk, e.kind, e.code))
+        if what & INPUT_KEEP != 0 { waitingInput.append(e) }
+        guard what & INPUT_PLAY != 0 else { return }
         input.play(e)
         options.onInput?(e)
         if e.kind != IN_KEY_DOWN && e.kind != IN_KEY_UP { rd_tracker_viewer_moved(&tracker, e.x, e.y, nowUs()) }
-        guard viewerDrags, clipboard != nil else { return }
-        if e.kind == IN_BUTTON_DOWN && e.code == 0 { dragSeen = options.dragBoard.changeCount; dragLooks = 20; dragList = nil; press += 1 }
-        if e.kind == IN_BUTTON_UP && e.code == 0 { dragLooks = 0; dragList = nil; press += 1 }
-        if e.kind == IN_MOVE && dragLooks > 0 { lookForDrag() }
+        if what & INPUT_PRESSED != 0 { dragSeen = options.dragBoard.changeCount }
+        if what & INPUT_LOOK != 0 { lookForDrag() }
     }
 
     private func playWaiting() {
-        let all = waitingInput ?? []
-        waitingInput = nil; handBusy = false
+        let all = waitingInput
+        waitingInput = []
+        rd_desk_hand_done(&desk)
         all.forEach(play)
         nextDrop()
     }
@@ -612,29 +560,23 @@ final class Host {
     /// The viewer began to drag something here. If it is files, the viewer gets their list, in case they are taken out of its window.
     private func lookForDrag() {
         guard options.dragBoard.changeCount != dragSeen else { return }
-        // Programs may fill it a moment after it changed.
-        dragLooks -= 1
-        guard options.dragBoard.types?.contains(.fileURL) == true else { return }
-        dragLooks = 0
-        let mine = press
-        clipboard?.offer({ [board = options.dragBoard] in Clipboard.dragged(board) }, at: nil) { [weak self] id in if let self, self.press == mine { self.dragList = id } }
+        let press = rd_desk_looked(&desk, options.dragBoard.types?.contains(.fileURL) == true ? 1 : 0)
+        guard press > 0 else { return }
+        clipboard?.offer({ [board = options.dragBoard] in Clipboard.dragged(board) }, at: nil) { [weak self] id in if let self { rd_desk_listed(&self.desk, press, id) } }
     }
 
     /// The viewer's Mac goes on with this drag.
     private func handOver(_ id: UInt32) {
-        guard id == dragList, input.buttons & 1 != 0, !handBusy else { return }
-        dragList = nil; dragLooks = 0
-        if input.dryRun { return input.releaseAll() }
-        handBusy = true; waitingInput = []
+        guard rd_desk_hand_over(&desk, id, input.buttons & 1 != 0 ? 1 : 0) == 1 else { return }
+        if input.dryRun { input.releaseAll(); return playWaiting() }
         hand.refuse(at: input.last, letGo: { [weak self] in self?.queue.sync { self?.input.releaseAll() } }, done: { [weak self] in self?.queue.async { self?.playWaiting() } })
     }
 
     /// Not while somebody holds a button.
     private func nextDrop() {
-        guard !handBusy, input.buttons == 0, !drops.isEmpty, input.dryRun || !CGEventSource.buttonState(.combinedSessionState, button: .left) else { return }
+        guard !drops.isEmpty, rd_desk_drop(&desk, input.buttons != 0 || !input.dryRun && CGEventSource.buttonState(.combinedSessionState, button: .left) ? 1 : 0) == 1 else { return }
         let (files, spot) = drops.removeFirst()
-        if input.dryRun { options.onDrop?(files, spot); return }
-        handBusy = true; waitingInput = []
+        if input.dryRun { options.onDrop?(files, spot); return playWaiting() }
         hand.drop(files, at: InputPlayer.place(spot.x, spot.y)) { [weak self] ok in
             self?.queue.async {
                 if !ok { self?.onClipSkip("The program at that place did not take the dropped files.") }
@@ -707,11 +649,11 @@ final class Host {
             if body.withUnsafeBytes({ rd_parse_input($0.bindMemory(to: UInt8.self).baseAddress, body.count, &e) }) == 1 {
                 play(e)
             }
-        case Int(MSG_PING): viewerDrags = h.flags & 1 != 0
+        case Int(MSG_PING): desk.drags = clipboard == nil ? 0 : h.flags & 1
         case Int(MSG_DRAG): handOver(h.id)
-        case Int(MSG_COVER): setCover(h.flags)
+        case Int(MSG_COVER): rd_desk_cover(&desk, h.flags); run()
         case Int(MSG_UNLOCK): unlock(body)
-        case Int(MSG_SCREEN): setScreen(h.id, h.flags & 1 != 0)
+        case Int(MSG_SCREEN): rd_desk_screen(&desk, h.id, h.flags & 1); run()
         case Int(MSG_CLIP): clipboard?.receive(h, body)
         case Int(MSG_CLIP_ACK): clipboard?.acknowledged(h.id)
         case Int(MSG_FILE_GET): clipboard?.asked(h, body)

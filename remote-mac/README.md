@@ -12,7 +12,7 @@ One app that shares a Mac's screen or controls another Mac. Apple silicon, macOS
 
 | Folder | What |
 |---|---|
-| `core/` | Blood: message format and checks, input validation, frame pacing, bit rate, what the host sends and sends again, the order of frames on the viewer, which path to the other Mac is tried and which one wins, addresses and session descriptions, which copies and lists of files are right and which piece of them is next, held keys, pointer tracking. It decides and the app does: it has no files, network or clock, and gets the time passed in. Has no macOS code, so that a Windows app can use it too. |
+| `core/` | Blood: message format and checks, input validation, frame pacing, bit rate, what the host sends and sends again, the order of frames on the viewer, which path to the other Mac is tried and which one wins, addresses and session descriptions, which copies and lists of files are right and which piece of them is next, when the host's screens turn black or virtual and come back, held keys, pointer tracking. It decides and the app does: it has no files, network or clock, and gets the time passed in. Has no macOS code, so that a Windows app can use it too. |
 | `app/` | Swift: screen capture, video hardware, device key, access, connection, input playback, window. |
 | `tests/` | Checks of trust, access, lost connections, keys, black screens, unlocking, virtual screens, copy and paste, dragging files, the menu bar item, sign-in, the control channel and the relay over 127.0.0.1, with throwaway keys. |
 
