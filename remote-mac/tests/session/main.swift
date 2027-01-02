@@ -61,6 +61,12 @@ for _ in 0..<5 {
     if t.why?.contains("ended the session") == true { goodbyes += 1 } else { other.insert(t.lost > 0 ? "lost" : t.why ?? "nothing") }; t.c.cancel(); wait(2) { viewer == nil }
 }
 ok(goodbyes == 5, "a late goodbye still arrives: \(goodbyes) of 5 \(other.sorted())")
+// Connections that say nothing get 8 seconds. The time of one that is gone must not end a newer one in its place.
+final class Silent { let c = NWConnection(to: at(47161), using: .tcp), since = Date(); var lived: Double?
+  init() { c.stateUpdateHandler = { [unowned self] s in if case .ready = s { c.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in if let self { self.lived = Date().timeIntervalSince(self.since) } } } }; c.start(queue: .main) } }
+for _ in 0..<200 { let c = Silent(); wait(0.02) { false }; c.c.cancel() }
+let silent = (0..<6).map { _ in Silent() }; wait(4) { silent.allSatisfy { $0.lived != nil } }
+let lives = silent.map { $0.lived ?? 99 }; ok(lives.allSatisfy { $0 > 7 && $0 < 12 }, "silent connections all get their 8 s: " + lives.map { String(format: "%.1f", $0) }.joined(separator: " "))
 h.stop(); wait(2) { viewer == nil }
 a = Try(v1, 47161); ok(!a.up && a.lost == 0 && a.why != nil, "a first try that fails is not repeated: \(a.why ?? "-")")
 while Date().timeIntervalSince(idleSince) < 25 { pause(1) }
