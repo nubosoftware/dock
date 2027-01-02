@@ -1,0 +1,80 @@
+/// Copied files. One side sends only a list of them, and the other asks for the contents piece by piece. The caller opens, reads
+/// and writes the files.
+namespace rd
+
+/// The most entries in one list.
+pub const MAX_ENTRIES: u64 = 20_000
+/// The largest sum of sizes: what the system's functions for sizes take.
+priv const MAX_TOTAL: u64 = 9_223_372_036_854_775_807
+
+/// Where the path of an entry is, and which one it is in the list.
+@derive(Copy)
+priv struct Listed {
+    start: u64
+    len: u64
+    parent: u64
+    order: u64
+    folder: bool
+}
+
+/// Checks a whole list. The number of entries, or 0 unless all of it is right: paths and links are text, no path comes twice, and
+/// each one is in a folder that came before it. A link is no folder, so nothing can be written through one. `total` gets the sum
+/// of the sizes.
+pub fn file_list(src: [u8], mut total: u64) -> u32 {
+    total = 0
+    let all: Vec<Listed> = []
+    let e = FileEntry { kind: 0, path_len: 0, link_len: 0, mode: 0, size: 0, changed: 0, start: 0, parent_len: 0, pad: 0 }
+    let sum: u64 = 0
+    let at: u64 = 0
+    while at < src.len() {
+        if all.len() == MAX_ENTRIES || !file_entry(src, at, mut e) { return 0 }
+        let link = e.start + e.path_len.to_u64()
+        let end = link + e.link_len.to_u64()
+        if !text_ok(src[e.start..link]) || !text_ok(src[link..end]) { return 0 }
+        if e.size > MAX_TOTAL - sum { return 0 }
+        sum += e.size
+        all.push(Listed { start: e.start, len: e.path_len.to_u64(), parent: e.parent_len.to_u64(), order: all.len(), folder: e.kind == 2 })
+        at = end
+    }
+    all.sort_by({ a, b => std.bytes.cmp(src[a.start..a.start + a.len], src[b.start..b.start + b.len]) })
+    for i in 0..all.len() {
+        let x = all[i]
+        if i > 0 {
+            let y = all[i - 1]
+            if std.bytes.eq(src[x.start..x.start + x.len], src[y.start..y.start + y.len]) { return 0 }
+        }
+        if x.parent > 0 && !folder_before(src, all.view_of(), x) { return 0 }
+    }
+    total = sum
+    all.len().to_u32()
+}
+
+/// Whether the folder of `x` is in the sorted list `all`, and came before `x`.
+priv fn folder_before(src: [u8], all: [Listed], x: Listed) -> bool {
+    let want = src[x.start..x.start + x.parent]
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let y = all[mid]
+        match std.bytes.cmp(src[y.start..y.start + y.len], want) {
+            .Less => { low = mid + 1 }
+            .Greater => { high = mid }
+            .Equal => { return y.folder && y.order < x.order }
+        }
+    }
+    false
+}
+
+/// UTF-8 without a zero, which would end it early for the system.
+priv fn text_ok(src: [u8]) -> bool {
+    if src.find_byte(0, src.len(), 0) < src.len() { return false }
+    utf8_ok(src)
+}
+
+priv fn utf8_ok(src: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(src)?
+        true
+    } catch { std.Malformed { .. } => false }
+}

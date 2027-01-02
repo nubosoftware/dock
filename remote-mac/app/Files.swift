@@ -5,33 +5,31 @@ import AppKit
 struct FileList {
     struct Item {
         var kind: UInt32, path: String, link: String, run: Bool, size: UInt64, changed: UInt64
-        /// The folder that it is in, or nil. Looks for the byte, as macOS and the core do: Swift can join a slash and the character
-        /// beside it into one that is not equal to "/".
-        var parent: String? { path.utf8.lastIndex(of: UInt8(ascii: "/")).map { String(path[..<$0]) } }
+        /// How many bytes of the path are the folder that it is in, or 0. In bytes, as macOS and the core see it: Swift can join a
+        /// slash and the character beside it into one that is not equal to "/".
+        var parent: Int
     }
-    static let most = 20_000
+    static let most = 20_000 // The same in core/files.blood.
     private(set) var items: [Item] = []
     private(set) var total: UInt64 = 0
     /// What the user copied: entries that are in no folder of this list.
-    var tops: [String] { items.filter { $0.parent == nil }.map(\.path) }
+    var topItems: [Item] { items.filter { $0.parent == 0 } }
+    var tops: [String] { topItems.map(\.path) }
     var title: String { let t = tops; return t.count == 1 ? cleanName(t[0]) : "\(t.count) items" }
 
-    /// Reads a list from the other Mac. Nil unless all of it is right. The core checks that no path leads out of its folder.
+    /// Reads a list from the other Mac. Nil unless all of it is right, which the core checks: no path leads out of its folder or
+    /// through a link.
     init?(_ d: Data) {
-        var at: UInt64 = 0, e = rd_FileEntry(), folders = Set<String>(), seen = Set<String>()
-        while at < d.count {
-            guard items.count < Self.most, d.withUnsafeBytes({ rd_file_entry($0.bindMemory(to: UInt8.self).baseAddress, d.count, at, &e) }) == 1 else { return nil }
-            let s = Int(e.start), m = s + Int(e.path_len), n = m + Int(e.link_len), base = d.startIndex
+        let count = d.withUnsafeBytes { rd_file_list($0.bindMemory(to: UInt8.self).baseAddress, d.count, &total) }
+        var at: UInt64 = 0, e = rd_FileEntry(), seen = Set<String>()
+        while items.count < count {
+            guard d.withUnsafeBytes({ rd_file_entry($0.bindMemory(to: UInt8.self).baseAddress, d.count, at, &e) }) == 1 else { return nil }
+            let s = d.startIndex + Int(e.start), m = s + Int(e.path_len), n = m + Int(e.link_len)
             // Not `String(data:encoding:)`, which drops a byte order mark, so that the path would not be the one that the core checked.
-            guard let path = String(validating: d[(base + s)..<(base + m)], as: UTF8.self), let link = String(validating: d[(base + m)..<(base + n)], as: UTF8.self), !link.utf8.contains(0), seen.insert(path).inserted else { return nil }
-            let item = Item(kind: e.kind, path: path, link: link, run: e.mode & 1 != 0, size: e.size, changed: e.changed)
-            if let parent = item.parent, !folders.contains(parent) { return nil }
-            if e.kind == 2 { folders.insert(path) }
-            items.append(item)
-            // Within Int64, which the system's functions for sizes take.
-            guard e.size <= UInt64(Int64.max) - total else { return nil }
-            total += e.size
-            at = UInt64(n)
+            // The core compares bytes. For macOS two spellings of one name are the same file, and for Swift they are equal too.
+            guard let path = String(validating: d[s..<m], as: UTF8.self), let link = String(validating: d[m..<n], as: UTF8.self), seen.insert(path).inserted else { return nil }
+            items.append(Item(kind: e.kind, path: path, link: link, run: e.mode & 1 != 0, size: e.size, changed: e.changed, parent: Int(e.parent_len)))
+            at = UInt64(n - d.startIndex)
         }
         if items.isEmpty { return nil }
     }
@@ -39,6 +37,7 @@ struct FileList {
     /// Lists files and folders on this Mac, with everything in them. The addresses are in the same order as the items.
     static func make(_ urls: [URL]) throws -> (data: Data, list: FileList, places: [String]) {
         var out = Data(), places: [String] = [], names = Set<String>()
+        let unfit = "These files cannot be copied to the other Mac."
         func add(_ place: String, _ path: String) throws {
             var s = stat()
             guard lstat(place, &s) == 0 else { throw Failure("\(cleanName((place as NSString).lastPathComponent)) cannot be read, so nothing was copied to the other Mac.") }
@@ -47,8 +46,11 @@ struct FileList {
             if kind == 0 { return }
             guard places.count < most else { throw Failure("Too many files to copy to the other Mac at once: the most is \(most).") }
             let link = kind == 3 ? Data(try FileManager.default.destinationOfSymbolicLink(atPath: place).utf8) : Data(), p = Data(path.utf8)
-            for n in [kind, UInt32(p.count), UInt32(link.count), kind == 1 && s.st_mode & 0o100 != 0 ? 1 : 0] { withUnsafeBytes(of: n.littleEndian) { out.append(contentsOf: $0) } }
-            for n in [kind == 1 ? UInt64(s.st_size) : 0, UInt64(max(0, s.st_mtimespec.tv_sec))] { withUnsafeBytes(of: n.littleEndian) { out.append(contentsOf: $0) } }
+            var e = rd_FileEntry(), head = Data(count: 32)
+            e.kind = kind; e.path_len = UInt32(p.count); e.link_len = UInt32(link.count); e.mode = kind == 1 && s.st_mode & 0o100 != 0 ? 1 : 0
+            e.size = kind == 1 ? UInt64(s.st_size) : 0; e.changed = UInt64(max(0, s.st_mtimespec.tv_sec))
+            guard head.withUnsafeMutableBytes({ rd_put_file_entry(&e, $0.bindMemory(to: UInt8.self).baseAddress, 32) }) == 1 else { throw Failure(unfit) }
+            out.append(head)
             out.append(p); out.append(link)
             places.append(place)
             if kind == 2 {
@@ -63,7 +65,7 @@ struct FileList {
             while !names.insert(name.lowercased()).inserted { name = whole.deletingPathExtension + " \(n)" + (whole.pathExtension.isEmpty ? "" : "." + whole.pathExtension); n += 1 }
             try add(place, name)
         }
-        guard out.count + 8 <= 8_388_608, let list = FileList(out) else { throw Failure("These files cannot be copied to the other Mac.") }
+        guard out.count + 8 <= 8_388_608, let list = FileList(out) else { throw Failure(unfit) }
         return (out, list, places)
     }
 }
@@ -262,11 +264,11 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
         let item = list.items[i], top = open(place.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard top >= 0 else { return false }
         defer { close(top) }
-        guard let parent = item.parent else { return symlinkat(item.link, top, item.path) == 0 }
-        let folder = openat(top, parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        if item.parent == 0 { return symlinkat(item.link, top, item.path) == 0 }
+        let folder = openat(top, String(decoding: item.path.utf8.prefix(item.parent), as: UTF8.self), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard folder >= 0 else { return false }
         defer { close(folder) }
-        return symlinkat(item.link, folder, String(decoding: item.path.utf8.dropFirst(parent.utf8.count + 1), as: UTF8.self)) == 0
+        return symlinkat(item.link, folder, String(decoding: item.path.utf8.dropFirst(item.parent + 1), as: UTF8.self)) == 0
     }
 
     private func end() {

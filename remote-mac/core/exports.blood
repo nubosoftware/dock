@@ -84,6 +84,12 @@ pub fn clip_take(mut c: rd.ClipIn, id: u32, flags: u32, len: u32) -> u32 { c.tak
 @export("rd_file_entry")
 pub fn file_entry(src: [u8], at: u64, mut e: rd.FileEntry) -> u32 { flag(rd.file_entry(src, at, mut e)) }
 
+@export("rd_put_file_entry")
+pub fn put_file_entry(e: rd.FileEntry, mut out: [u8]) -> u32 { flag(rd.put_file_entry(e, mut out)) }
+
+@export("rd_file_list")
+pub fn file_list(src: [u8], mut total: u64) -> u32 { rd.file_list(src, mut total) }
+
 @export("rd_flow_start")
 pub fn flow_start(mut f: rd.Flow) { f = rd.Flow.start() }
 

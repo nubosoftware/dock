@@ -335,26 +335,51 @@ pub struct FileEntry {
     pub changed: u64
     /// Where the path starts. The link follows it, and then the next entry.
     pub start: u64
+    /// How much of the path is the folder that it is in, or 0. Not in the list itself.
+    pub parent_len: u32
+    pub pad: u32
 }
 
 priv const ENTRY: u64 = 32
-/// A petabyte. The sum of a long list can still be too large, so the app checks that.
+/// A petabyte. The sum of a long list can still be too large, see `file_list`.
 priv const MAX_FILE: u64 = 1_125_899_906_842_624
+
+priv fn entry_ok(e: FileEntry) -> bool {
+    if e.kind < 1 || e.kind > 3 || e.path_len < 1 || e.path_len > 1_024 || e.link_len > 1_024 || e.mode > 1 || e.size > MAX_FILE { return false }
+    (e.kind == 3) == (e.link_len > 0) && (e.kind == 1 || e.size == 0)
+}
+
+/// Writes what comes before the path and the link.
+pub fn put_file_entry(e: FileEntry, mut out: [u8]) -> bool {
+    if out.len() < ENTRY || !entry_ok(e) { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, e.kind)
+    std.bytes.store_u32_le_slice(mut out, 4, e.path_len)
+    std.bytes.store_u32_le_slice(mut out, 8, e.link_len)
+    std.bytes.store_u32_le_slice(mut out, 12, e.mode)
+    std.bytes.store_u64_le_slice(mut out, 16, e.size)
+    std.bytes.store_u64_le_slice(mut out, 24, e.changed)
+    true
+}
 
 /// Reads the entry at `at`. False at the end and for anything malformed, also a path that could lead out of the folder it is put in.
 pub fn file_entry(src: [u8], at: u64, mut e: FileEntry) -> bool {
     if at > src.len() || src.len() - at < ENTRY { return false }
-    let kind = std.bytes.load_u32_le(src, at)
-    let path_len = std.bytes.load_u32_le(src, at + 4)
-    let link_len = std.bytes.load_u32_le(src, at + 8)
-    let mode = std.bytes.load_u32_le(src, at + 12)
-    let size = std.bytes.load_u64_le(src, at + 16)
-    if kind < 1 || kind > 3 || path_len < 1 || path_len > 1_024 || link_len > 1_024 || mode > 1 || size > MAX_FILE { return false }
-    if (kind == 3) != (link_len > 0) || (kind != 1 && size != 0) { return false }
-    let start = at + ENTRY
-    if path_len.to_u64() + link_len.to_u64() > src.len() - start { return false }
-    if !path_ok(src[start..start + path_len.to_u64()]) { return false }
-    e = FileEntry { kind: kind, path_len: path_len, link_len: link_len, mode: mode, size: size, changed: std.bytes.load_u64_le(src, at + 24), start: start }
+    let got = FileEntry {
+        kind: std.bytes.load_u32_le(src, at),
+        path_len: std.bytes.load_u32_le(src, at + 4),
+        link_len: std.bytes.load_u32_le(src, at + 8),
+        mode: std.bytes.load_u32_le(src, at + 12),
+        size: std.bytes.load_u64_le(src, at + 16),
+        changed: std.bytes.load_u64_le(src, at + 24),
+        start: at + ENTRY,
+        parent_len: 0,
+        pad: 0,
+    }
+    if !entry_ok(got) || got.path_len.to_u64() + got.link_len.to_u64() > src.len() - got.start { return false }
+    let path = src[got.start..got.start + got.path_len.to_u64()]
+    if !path_ok(path) { return false }
+    for i in 0..path.len() { if path[i] == 47 { got.parent_len = i.to_u32() } }
+    e = got
     true
 }
 
