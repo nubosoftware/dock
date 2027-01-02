@@ -23,9 +23,10 @@ final class KeyGrab {
     deinit { stop() }
 
     /// False without the permission. The window then gets only what macOS leaves.
-    @discardableResult func start() -> Bool {
+    /// With `on` false it only waits for the way out to be pressed again.
+    @discardableResult func start(on: Bool = true) -> Bool {
         if tap != nil { return true }
-        on = true
+        self.on = on
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
         let mask = types.reduce(CGEventMask(0)) { $0 | 1 << $1.rawValue }
         guard AXIsProcessTrusted(), let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, e, me in

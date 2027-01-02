@@ -180,6 +180,9 @@ pub fn race_udp_open(mut r: rd.Race, now_us: u64) { r.udp_open(now_us) }
 @export("rd_race_udp_failed")
 pub fn race_udp_failed(mut r: rd.Race, now_us: u64) { r.udp_failed(now_us) }
 
+@export("rd_race_may_move")
+pub fn race_may_move(mut r: rd.Race, now_us: u64) { r.may_move(now_us) }
+
 @export("rd_race_connected")
 pub fn race_connected(mut r: rd.Race, route: u32, now_us: u64) { r.connected(route, now_us) }
 

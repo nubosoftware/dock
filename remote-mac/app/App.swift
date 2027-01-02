@@ -145,7 +145,7 @@ final class Model: ObservableObject {
         let need = sendShortcuts && !Permission.control.given && !needs.contains(.control) && access?.signedOut == false && trust?.hosts.contains(where: \.isUsed) == true
         if need != shortcutsNeed { shortcutsNeed = need }
     }
-    private func startGrab() { if sendShortcuts, window?.isKeyWindow == true { grab?.start() } }
+    private func startGrab(on: Bool = true) { if sendShortcuts, window?.isKeyWindow == true { grab?.start(on: on) } }
 
     // What the window says
 
@@ -399,7 +399,9 @@ final class Model: ObservableObject {
         c.onConnected = { [weak self, weak c] v, route in
             guard let self, let c, self.connector === c, let view = views.first(where: { $0.viewer === v }) else { return }
             views = []
-            self.trust?.used(d.key); shown = view; self.show(view, d.name, route, d.id, unlock); self.checkShortcuts()
+            // Without a loss before, the session moved from the relay to a better path.
+            let old = shown?.live == true ? shown : nil
+            self.trust?.used(d.key); shown = view; self.show(view, d.name, route, d.id, unlock, from: old); self.checkShortcuts()
         }
         c.onEnd = { [weak self, weak c] why in
             guard let self, let c, self.connector === c else { return }
@@ -431,13 +433,13 @@ final class Model: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak w] in if let w, w.subtitle == why { w.subtitle = self?.route ?? "" } }
     }
 
-    private func show(_ view: RemoteView, _ name: String, _ route: Route, _ id: String, _ unlock: UnlockFlow) {
+    private func show(_ view: RemoteView, _ name: String, _ route: Route, _ id: String, _ unlock: UnlockFlow, from: RemoteView? = nil) {
         connecting = false
         viewStatus = "Connected to \(name) (\(route.rawValue))"
-        let old = window
+        let old = window, keysHere = from != nil && grab?.on == false
         let w = old ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = name
-        w.subtitle = route.rawValue
+        w.subtitle = keysHere ? Self.grabOff : route.rawValue
         self.route = route.rawValue
         shownViewer = view.viewer
         windowID = id
@@ -447,6 +449,7 @@ final class Model: ObservableObject {
             if !RemoteFrame.restore(w, id) && !fits { view.onFirstPicture = { [weak w] size in DispatchQueue.main.async { if let w { RemoteFrame.shape(w, size) } } } }
         }
         w.contentView = view
+        if let from { view.goesOn(from: from) }
         let c = WindowCloser(closed: { [weak self] in self?.keepFrame(); self?.connector?.cancel() }, sized: { [weak self] in self?.keepFrame() }, focused: { [weak self, weak view] in view?.viewer.focus(true); self?.startGrab() }, blurred: { [weak self, weak view] in
             self?.grab?.stop()
             view?.releaseAll(); view?.viewer.focus(false)
@@ -479,22 +482,22 @@ final class Model: ObservableObject {
             w.makeKeyAndOrderFront(nil)
         }
         hideButtons()
-        follow(view, id, unlock)
+        follow(view, id, unlock, moved: from != nil)
         w.makeFirstResponder(view)
         // After reconnecting, the window has the focus already.
-        if w.isKeyWindow { view.viewer.focus(true); startGrab() }
+        if w.isKeyWindow { view.viewer.focus(true); startGrab(on: !keysHere) }
     }
 
     private func hideButtons() { for b in [coverButton, fitButton, unlockButton] { b?.isHidden = true } }
 
     /// Shows in the title bar what the other Mac can do and does.
-    private func follow(_ view: RemoteView, _ id: String, _ unlock: UnlockFlow) {
+    private func follow(_ view: RemoteView, _ id: String, _ unlock: UnlockFlow, moved: Bool) {
         let v = view.viewer
         func now<T>(_ f: @escaping (T) -> Void) -> (T) -> Void { { [weak self, weak v] s in DispatchQueue.main.async { if let self, let v, self.shownViewer === v { f(s) } } } }
         // Also after connecting again: that Mac shows its screens after a while, and then it is locked.
         var start = StartUp(black: startsBlack.contains(id))
         unlock.waitsForCover = start.black
-        fitted = nil
+        if !moved { fitted = nil }
         let fitFirst = { [weak self] in if let self, self.fits, self.fitted == nil, start.mayFit { self.fit() } }
         v.watchCover(now { [weak self, weak v] s in
             self?.coverButton?.isHidden = !s.can

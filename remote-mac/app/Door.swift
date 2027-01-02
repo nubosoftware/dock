@@ -65,7 +65,8 @@ final class Door {
             self.onPeer(p)
         }
         p.onClose = { [weak self] _ in self?.pending[id] = nil }
-        queue.asyncAfter(deadline: .now() + 8) { [weak self] in self?.pending[id]?.close("") }
+        // `id` is a place in memory, which a later connection can get.
+        queue.asyncAfter(deadline: .now() + 8) { [weak self, weak p] in if let self, let p, self.pending[id] === p { p.close("") } }
         p.start()
     }
 }
