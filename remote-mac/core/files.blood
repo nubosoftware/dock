@@ -252,7 +252,8 @@ pub fn Fetch.fail(mut f: Fetch) -> bool {
     true
 }
 
-pub fn Fetch.stalled(f: Fetch, now_us: u64) -> bool { f.state == RUNNING && now_us > f.heard_us && now_us - f.heard_us > STALLED_US }
+/// Nothing came for two minutes, or the last step takes that long.
+pub fn Fetch.stalled(f: Fetch, now_us: u64) -> bool { (f.state == RUNNING || f.state == ENDING) && now_us > f.heard_us && now_us - f.heard_us > STALLED_US }
 
 /// A list that this Mac sent, whose files the other one may ask for.
 @repr(C) @derive(Copy)

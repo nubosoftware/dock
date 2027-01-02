@@ -245,6 +245,36 @@ test "a copy starts once and ends once" {
     assert h.fail() && !h.end() && !h.next(1, 5, 0, mut s)
 }
 
+test "a copy can be stopped, and given up, while its last step is done" {
+    let f = fetching()
+    let s = no_step()
+    assert f.next(0, 0, 0, mut s) && s.what == FETCH_END
+    assert !f.stalled(120 * SEC) && f.stalled(120 * SEC + 1)
+    assert f.fail() && !f.end() && !f.fail()
+}
+
+test "fewer pieces are asked for when answers wait" {
+    let b: [u8; 64] = [0u8; 64]
+    let w = no_write()
+    let f = fetching()
+    let now: u64 = 50 * SEC
+    for _ in 0..40u64 {
+        let p = asks(mut f, 10, now)
+        now += 5_000
+        assert answer(mut b, p, 0) && f.part(b[0..26], now, mut w) == PART_WRITE
+    }
+    assert f.flow.best_us == 5_000 && f.flow.window > 4
+    for _ in 0..8u64 {
+        let p = asks(mut f, 10, now)
+        now += 80_000
+        assert answer(mut b, p, 0) && f.part(b[0..26], now, mut w) == PART_WRITE
+    }
+    assert f.flow.window == 1 && f.flow.waiting == 0
+    // A clock that looks back a little does not end the copy.
+    let p = asks(mut f, 10, now)
+    assert answer(mut b, p, 0) && f.part(b[0..26], now - 1, mut w) == PART_WRITE
+}
+
 test "folders, empty files and links need no contents" {
     let f = fetching()
     let s = no_step()
@@ -446,8 +476,10 @@ test "only so many pieces wait for the disk" {
     assert !o.asked(1, p, 10, 1)
     o.read()
     assert o.asked(1, p, 10, 1) && !o.asked(1, p, 10, 1)
-    // The disk may answer after the lists are gone.
+    // The disk may answer after the lists are gone, and still has as much to do.
     o.clear()
+    o.add(1, 1_000)
+    assert !o.asked(1, p, 10, 1)
     for _ in 0..70u64 { o.read() }
     assert o.reading == 0
 }

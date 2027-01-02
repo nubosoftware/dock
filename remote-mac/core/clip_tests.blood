@@ -93,6 +93,9 @@ test "text that is none is left out, and the rest is kept" {
     let zero = std.bytes.Bytes.with_capacity(128)
     form(mut zero, 1, b"a\x00b")
     assert copied(zero.view_of(), mut c) && c.parts[0].len == 3
+    let list = std.bytes.Bytes.with_capacity(128)
+    form(mut list, 5, b"")
+    assert !copied(list.view_of(), mut c)
     // Empty forms count for nothing.
     let empty = std.bytes.Bytes.with_capacity(128)
     form(mut empty, 1, b"")
@@ -164,6 +167,13 @@ test "only acknowledgements for this copy count" {
     assert sends(mut c, 0, 32_768, 1) && sends(mut c, 32_768, 32_768, 0)
     assert !c.acknowledged(1) && !c.acknowledged(1) && waits(mut c)
     assert c.acknowledged(2) && sends(mut c, 65_536, 32_768, 0) && waits(mut c)
+}
+
+test "the numbers of copies start again after the last one" {
+    let c = ClipOut.start()
+    c.id = 0xffff_ffff
+    c.begin(5, false)
+    assert c.id == 0 && sends(mut c, 0, 5, 3)
 }
 
 test "a list stays busy until it is on the other clipboard" {
