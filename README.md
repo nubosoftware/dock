@@ -121,10 +121,10 @@ The downloaded app works with your server too. Before you sign in, open **Advanc
 
 ## Build the app yourself
 
-You need Xcode's command line tools, CMake (`brew install cmake`) and version 0.0.25 of the [Blood](https://github.com/anomalyco/blood) compiler. Blood changes quickly, so ask for that version:
+You need Xcode's command line tools, CMake (`brew install cmake`) and version 0.0.30 of the [Blood](https://github.com/anomalyco/blood) compiler. Blood changes quickly, so ask for that version:
 
     curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-    sh install.sh --version 0.0.25
+    sh install.sh --version 0.0.30
 
 Then build:
 

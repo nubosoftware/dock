@@ -1,0 +1,64 @@
+/// The flags of PING. The host tells with them what it can do, and how its screens and its lock screen are.
+namespace rd
+
+/// Each field is 0 or 1.
+@repr(C) @derive(Copy)
+pub struct PingState {
+    /// Takes files that are dragged there.
+    pub drags: u32
+    /// Can make its screens black, they are black, and the last try failed.
+    pub covers: u32
+    pub covered: u32
+    pub cover_failed: u32
+    /// Takes the password of the user there, the screen is locked, and the last password was wrong or could not be typed.
+    pub unlocks: u32
+    pub locked: u32
+    pub wrong: u32
+    pub untyped: u32
+    /// Can have a virtual screen, has one, and the last try failed.
+    pub screens: u32
+    pub screen_on: u32
+    pub screen_failed: u32
+}
+
+priv const DRAGS: u32 = 1
+priv const COVERS: u32 = 2
+priv const COVERED: u32 = 4
+priv const COVER_FAILED: u32 = 8
+priv const LOCKED: u32 = 16
+priv const UNLOCKS: u32 = 32
+priv const WRONG: u32 = 64
+priv const UNTYPED: u32 = 128
+priv const SCREENS: u32 = 256
+priv const SCREEN_ON: u32 = 512
+priv const SCREEN_FAILED: u32 = 1024
+
+priv fn bit(on: u32, flag: u32) -> u32 { if on != 0 { flag } else { 0 } }
+
+/// What the host sends. The lock screen is only told to a viewer that may unlock it.
+pub fn ping_flags(s: PingState) -> u32 {
+    let f = bit(s.drags, DRAGS) | bit(s.covers, COVERS) | bit(s.covered, COVERED) | bit(s.cover_failed, COVER_FAILED)
+    if s.screens != 0 { f = f | SCREENS | bit(s.screen_on, SCREEN_ON) | bit(s.screen_failed, SCREEN_FAILED) }
+    if s.unlocks != 0 {
+        f = f | UNLOCKS
+        if s.locked != 0 { f = f | LOCKED | (if s.wrong != 0 { WRONG } else { bit(s.untyped, UNTYPED) }) }
+    }
+    f
+}
+
+/// What the viewer reads. An older host sends fewer flags, and bits that are not known here mean nothing.
+pub fn ping_state(flags: u32, mut s: PingState) {
+    s.drags = has(flags, DRAGS)
+    s.covers = has(flags, COVERS)
+    s.covered = has(flags, COVERED)
+    s.cover_failed = has(flags, COVER_FAILED)
+    s.unlocks = has(flags, UNLOCKS)
+    s.locked = has(flags, LOCKED)
+    s.wrong = has(flags, WRONG)
+    s.untyped = has(flags, UNTYPED)
+    s.screens = has(flags, SCREENS)
+    s.screen_on = has(flags, SCREEN_ON)
+    s.screen_failed = has(flags, SCREEN_FAILED)
+}
+
+priv fn has(flags: u32, flag: u32) -> u32 { if flags & flag != 0 { 1 } else { 0 } }

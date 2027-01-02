@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds build/Nubo Dock.app. Needs Blood 0.0.25, Xcode's command line tools and CMake.
+# Builds build/Nubo Dock.app. Needs Blood 0.0.30, Xcode's command line tools and CMake.
 set -eu
 cd "$(dirname "$0")"
 BLOOD=${BLOOD:-$HOME/.blood/bin/blood}

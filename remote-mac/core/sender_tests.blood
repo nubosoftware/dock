@@ -1,0 +1,282 @@
+namespace rd
+
+priv const UNKNOWN: u32 = 0xffff_ffff
+
+priv fn no_encode() -> Encode { Encode { key: 9, pad: 0, time_us: 0 } }
+priv fn no_place() -> Placed { Placed { id: 9, lane: 9, again_us: 9 } }
+
+/// A new picture is encoded as a delta of 1,000 bytes and sent over `control`.
+priv fn send_one(mut s: Sender, now_us: u64) -> u32 {
+    let e = no_encode()
+    let p = no_place()
+    let _ = s.picture()
+    if !s.begin(now_us, 640, 360, mut e) { return 0 }
+    s.encoded(1, e.key != 0, 1_000, false, now_us, mut p)
+    p.id
+}
+
+test "only the first picture is a keyframe" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    assert !s.begin(100, 640, 360, mut e)
+    assert !s.picture()
+    assert s.begin(100, 640, 360, mut e) && e.key == 1
+    s.encoded(1, true, 1_000, false, 200, mut p)
+    assert p.id == 1
+    let _ = s.picture()
+    assert s.begin(300, 640, 360, mut e) && e.key == 0
+}
+
+test "another size gives a keyframe" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    assert send_one(mut s, 100) == 1
+    let _ = s.picture()
+    assert s.begin(200, 640, 400, mut e) && e.key == 1
+    s.encoded(1, true, 1_000, false, 200, mut p)
+    let _ = s.picture()
+    assert s.begin(300, 800, 400, mut e) && e.key == 1
+}
+
+test "another size while a picture is in the encoder gives a keyframe next" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    assert send_one(mut s, 100) == 1
+    let _ = s.picture()
+    assert s.begin(200, 640, 360, mut e) && e.key == 0
+    let _ = s.picture()
+    assert !s.begin(300, 800, 400, mut e)
+    s.encoded(1, false, 1_000, false, 300, mut p)
+    assert s.begin(300, 800, 400, mut e) && e.key == 1
+}
+
+test "a viewer that asks gets a keyframe, once" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    assert send_one(mut s, 100) == 1
+    s.want_key()
+    assert s.again()
+    assert s.begin(200, 640, 360, mut e) && e.key == 1
+    s.encoded(1, true, 1_000, false, 200, mut p)
+    assert s.again()
+    assert s.begin(300, 640, 360, mut e) && e.key == 0
+}
+
+test "times only rise" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    let _ = s.picture()
+    assert s.begin(100, 640, 360, mut e) && e.time_us == 100
+    s.encoded(1, true, 1_000, false, 100, mut p)
+    let _ = s.picture()
+    assert s.begin(100, 640, 360, mut e) && e.time_us == 101
+}
+
+test "only the newest picture waits" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    assert !s.picture()
+    assert s.picture()
+    assert s.serial == 2
+    assert s.begin(100, 640, 360, mut e)
+    assert !s.begin(100, 640, 360, mut e)
+    assert !s.picture()
+}
+
+test "a dropped picture is tried again after 50 ms, and a keyframe as one" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    let _ = s.picture()
+    assert s.begin(100, 640, 360, mut e) && e.key == 1
+    s.encoded(0, false, 0, false, 200, mut p)
+    assert p.id == 0 && p.lane == 0 && p.again_us == 50_000
+    assert s.again()
+    assert s.begin(300, 640, 360, mut e) && e.key == 1
+    s.encoded(1, true, 1_000, false, 300, mut p)
+    assert p.id == 1 && p.again_us == 0
+    // A delta that was dropped stays a delta.
+    let _ = s.picture()
+    assert s.begin(400, 640, 360, mut e) && e.key == 0
+    s.encoded(0, false, 0, false, 400, mut p)
+    assert s.again() && s.begin(500, 640, 360, mut e) && e.key == 0
+}
+
+test "after a picture that cannot be read comes a keyframe" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    assert send_one(mut s, 100) == 1
+    let _ = s.picture()
+    assert s.begin(200, 640, 360, mut e) && e.key == 0
+    s.encoded(2, false, 1_000, false, 200, mut p)
+    assert p.id == 0 && p.lane == 0 && p.again_us == 50_000
+    assert s.again() && s.begin(300, 640, 360, mut e) && e.key == 1
+}
+
+test "only small deltas go on video" {
+    let e = no_encode()
+    let p = no_place()
+    for c in [(false, 65_536u64, true, 2u32), (false, 65_537u64, true, 1u32), (true, 1_000u64, true, 1u32), (false, 1_000u64, false, 1u32)] {
+        let s = Sender.start(20_000_000)
+        let _ = s.picture()
+        assert s.begin(100, 640, 360, mut e)
+        s.encoded(1, c.0, c.1, c.2, 200, mut p)
+        assert p.id == 1 && p.lane == c.3
+        // What goes on `control` cannot get lost.
+        assert (s.lost(10_000_000) != 0) == (c.3 == 2)
+    }
+}
+
+test "a soft picture is sent again until it is sharp, 90 times at most" {
+    let s = Sender.start(20_000_000)
+    assert send_one(mut s, 100) == 1
+    assert s.sharpness(200, 1_000) == 0 && s.soft_since_us == 0
+    assert s.sharpness(UNKNOWN, 1_000) == 0
+    assert s.sharpness(201, 1_000) == 33_000 && s.soft_since_us == 1_000
+    let e = no_encode()
+    let p = no_place()
+    for i in 1..91u32 {
+        assert s.sharper(s.serial) && s.repeats == i
+        assert s.begin(1_000 * i.to_u64(), 640, 360, mut e)
+        s.encoded(1, false, 1_000, false, 1_000 * i.to_u64(), mut p)
+        assert s.ack(p.id, 0, 1_000 * i.to_u64()) & 1 == 1
+        assert s.sharpness(201, 5_000) == (if i < 90 { 33_000 } else { 0 })
+    }
+    assert s.soft_since_us == 0
+}
+
+test "a newer picture ends the repeats" {
+    let s = Sender.start(20_000_000)
+    assert send_one(mut s, 100) == 1
+    let old = s.serial
+    assert s.sharpness(900, 1_000) == 33_000
+    assert s.sharper(old) && s.repeats == 1
+    // It waits already.
+    assert !s.sharper(old) && s.repeats == 1
+    let e = no_encode()
+    assert s.begin(2_000, 640, 360, mut e)
+    assert !s.picture() && s.repeats == 0 && s.soft_since_us == 0
+    let p = no_place()
+    s.encoded(1, false, 1_000, false, 3_000, mut p)
+    assert s.begin(3_000, 640, 360, mut e)
+    // Nothing waits now, but the picture is another one.
+    assert !s.sharper(old) && s.sharper(s.serial)
+}
+
+test "after the capture stopped, its last picture is not sent again" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    assert !s.again()
+    assert send_one(mut s, 100) == 1
+    let _ = s.picture()
+    let serial = s.serial
+    s.forget()
+    assert !s.again() && !s.sharper(serial) && !s.begin(200, 640, 360, mut e)
+    assert !s.picture()
+    assert s.begin(300, 640, 360, mut e)
+}
+
+test "an acknowledgement counts once, and only for a frame that was sent" {
+    let s = Sender.start(20_000_000)
+    assert s.ack(1, 0, 1_000) == 0
+    assert send_one(mut s, 1_000) == 1
+    // Its frame has a time in the future.
+    assert s.ack(1, 2_001, 2_000) == 0
+    assert s.ack(2, 1_000, 2_000) == 0
+    assert s.ack(0, 1_000, 2_000) == 0
+    assert s.ack(1, 1_000, 2_000) == 1
+    assert s.ack(1, 1_000, 2_000) == 0
+    assert s.pacer.best_us == 1_000
+}
+
+test "each frame keeps its own sending time" {
+    let s = Sender.start(20_000_000)
+    for now_us in [1_000u64, 11_000, 21_000] { assert send_one(mut s, now_us) != 0 }
+    assert s.ack(1, 1_000, 22_000) == 1
+    assert s.pacer.best_us == 21_000
+}
+
+test "an acknowledgement after the frame counted as lost changes nothing" {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    assert send_one(mut s, 1_000) == 1
+    assert s.ack(1, 1_000, 2_000) == 1
+    let _ = s.picture()
+    assert s.begin(3_000, 640, 360, mut e)
+    s.encoded(1, false, 1_000, true, 3_000, mut p)
+    assert p.id == 2 && p.lane == 2
+    assert s.lost(100_000) == 0
+    // One was lost, and the bit rate went down.
+    assert s.lost(300_000) == 3
+    let rate = s.pacer.bitrate
+    assert rate < 20_000_000
+    assert s.ack(2, 3_000, 310_000) == 0 && s.pacer.bitrate == rate
+    assert s.lost(310_000) == 0
+}
+
+test "a slow acknowledgement tells that the bit rate changed" {
+    let s = Sender.start(20_000_000)
+    assert send_one(mut s, 1_000) == 1
+    assert s.ack(1, 1_000, 2_001_000) == 3
+    assert s.pacer.bitrate < 20_000_000
+}
+
+test "whatever happens, ids rise by one and few frames are on their way" (seed: u64, mut random: std.Tape) {
+    let s = Sender.start(20_000_000)
+    let e = no_encode()
+    let p = no_place()
+    let now: u64 = 1
+    let last: u32 = 0
+    let last_time: u64 = 0
+    let has = false
+    let waits = false
+    let inside = false
+    for _ in 0..300u64 {
+        now += random.pick(40_000)
+        match random.pick(10) {
+            0 | 1 | 2 => {
+                assert s.picture() == waits
+                has = true
+                waits = true
+            },
+            3 => {
+                assert s.again() == (has && !waits)
+                waits = has
+            },
+            4 => {
+                if random.pick(6) == 0 {
+                    s.forget()
+                    has = false
+                    waits = false
+                }
+            },
+            5 => { let _ = s.ack(last - std.num.min(last, random.pick(3).to_u32()), 0, now) },
+            6 => { let _ = s.lost(now) },
+            7 => { if random.pick(4) == 0 { s.want_key() } },
+            _ => {},
+        }
+        if inside && random.pick(3) != 0 {
+            let result = random.pick(8).to_u32()
+            s.encoded(if result < 2 { result * 2 } else { 1 }, e.key != 0, 1_000, random.pick(2) == 0, now, mut p)
+            inside = false
+            if result < 2 { assert p.id == 0 && p.lane == 0 && p.again_us > 0 } else {
+                assert p.id == last + 1 && p.lane != 0
+                last = p.id
+            }
+        }
+        if s.begin(now, 640, 360, mut e) {
+            assert waits && !inside && e.time_us > last_time
+            last_time = e.time_us
+            waits = false
+            inside = true
+        }
+        assert s.pacer.sent - s.pacer.acked + s.pacer.encoding <= 12
+    }
+}

@@ -1,0 +1,79 @@
+namespace rd
+
+priv fn nothing() -> PingState {
+    PingState { drags: 0, covers: 0, covered: 0, cover_failed: 0, unlocks: 0, locked: 0, wrong: 0, untyped: 0, screens: 0, screen_on: 0, screen_failed: 0 }
+}
+
+test "each flag of PING has its bit" {
+    let s = nothing()
+    assert ping_flags(s) == 0
+    s.drags = 1
+    assert ping_flags(s) == 1
+    s.covers = 1
+    assert ping_flags(s) == 3
+    s.covered = 1
+    assert ping_flags(s) == 7
+    s.cover_failed = 1
+    assert ping_flags(s) == 15
+    s = nothing()
+    s.unlocks = 1
+    assert ping_flags(s) == 32
+    s.locked = 1
+    assert ping_flags(s) == 48
+    s.untyped = 1
+    assert ping_flags(s) == 176
+    s = nothing()
+    s.screens = 1
+    assert ping_flags(s) == 256
+    s.screen_on = 1
+    assert ping_flags(s) == 768
+    s.screen_failed = 1
+    assert ping_flags(s) == 1792
+}
+
+test "the lock screen is only told to a viewer that may unlock" {
+    let s = nothing()
+    s.locked = 1
+    s.wrong = 1
+    s.untyped = 1
+    assert ping_flags(s) == 0
+}
+
+test "how unlocking went is only told while the screen is locked, and wrong wins" {
+    let s = nothing()
+    s.unlocks = 1
+    s.wrong = 1
+    s.untyped = 1
+    assert ping_flags(s) == 32
+    s.locked = 1
+    assert ping_flags(s) == 112
+}
+
+test "nothing about a virtual screen where there can be none" {
+    let s = nothing()
+    s.screen_on = 1
+    s.screen_failed = 1
+    assert ping_flags(s) == 0
+}
+
+test "each bit of PING is read into its own field" {
+    let s = nothing()
+    ping_state(1 | 4 | 16 | 64 | 256 | 1024, mut s)
+    assert s.drags == 1 && s.covers == 0 && s.covered == 1 && s.cover_failed == 0
+    assert s.locked == 1 && s.unlocks == 0 && s.wrong == 1 && s.untyped == 0
+    assert s.screens == 1 && s.screen_on == 0 && s.screen_failed == 1
+    ping_state(2 | 8 | 32 | 128 | 512, mut s)
+    assert s.drags == 0 && s.covers == 1 && s.covered == 0 && s.cover_failed == 1
+    assert s.locked == 0 && s.unlocks == 1 && s.wrong == 0 && s.untyped == 1
+    assert s.screens == 0 && s.screen_on == 1 && s.screen_failed == 0
+}
+
+test "an older host offers nothing, and bits from a newer one are ignored" {
+    for flags in [0u32, 0xffff_f800] {
+        let s = nothing()
+        s.covers = 1
+        s.locked = 1
+        ping_state(flags, mut s)
+        assert ping_flags(s) == 0 && s.locked == 0 && s.covered == 0 && s.wrong == 0 && s.screen_on == 0
+    }
+}

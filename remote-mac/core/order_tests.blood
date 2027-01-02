@@ -1,0 +1,187 @@
+namespace rd
+
+/// Takes every step there is now, and compares them with pairs of what and id.
+priv fn gives(mut o: Order, now_us: u64, want: [u32]) -> bool {
+    let s = Step { what: 0, id: 0 }
+    let i: u64 = 0
+    while o.next(now_us, mut s) {
+        if i + 2 > want.len() || s.what != want[i] || s.id != want[i + 1] { return false }
+        i += 2
+    }
+    i == want.len()
+}
+
+/// After keyframe 1, at time 0.
+priv fn running() -> Order {
+    let o = Order.start()
+    let _ = o.frame(1, true, false, 0)
+    let _ = gives(mut o, 0, [ORDER_DECODE, 1])
+    o
+}
+
+test "a keyframe starts the picture" {
+    let o = Order.start()
+    assert o.frame(1, true, false, 0)
+    assert gives(mut o, 0, [ORDER_DECODE, 1])
+}
+
+test "without a keyframe first, one is asked for" {
+    let o = Order.start()
+    assert o.frame(1, false, false, 0)
+    assert gives(mut o, 0, [ORDER_DROP, 1, ORDER_ASK, 0])
+}
+
+test "a frame that came early waits for the one before it" {
+    let o = running()
+    assert o.frame(3, false, true, 0)
+    assert gives(mut o, 0, [])
+    assert o.frame(2, false, true, 0)
+    assert gives(mut o, 0, [ORDER_DECODE, 2, ORDER_DECODE, 3])
+}
+
+test "frames that came in reverse are decoded in order" {
+    let o = running()
+    for id in [4u32, 3, 2] { assert o.frame(id, false, true, 0) }
+    assert gives(mut o, 0, [ORDER_DECODE, 2, ORDER_DECODE, 3, ORDER_DECODE, 4])
+}
+
+test "after 50 ms the missing frame counts as lost" {
+    let o = running()
+    assert o.frame(3, false, true, 0)
+    o.tick(49_999)
+    assert gives(mut o, 49_999, [])
+    o.tick(50_000)
+    assert gives(mut o, 50_000, [ORDER_DROP, 3, ORDER_ASK, 0])
+}
+
+test "while a keyframe is awaited, frames are acknowledged at once and those before it are dropped" {
+    let o = running()
+    assert o.frame(3, false, true, 0)
+    o.tick(50_000)
+    assert gives(mut o, 50_000, [ORDER_DROP, 3, ORDER_ASK, 0])
+    assert o.frame(4, false, true, 51_000)
+    assert gives(mut o, 51_000, [ORDER_ACK, 4])
+    assert o.frame(5, true, false, 52_000)
+    assert gives(mut o, 52_000, [ORDER_DECODE, 5, ORDER_DROP, 4])
+}
+
+test "a frame that overtook its keyframe is decoded after it" {
+    let o = running()
+    assert o.frame(3, false, false, 0)
+    assert gives(mut o, 0, [ORDER_DROP, 3, ORDER_ASK, 0])
+    assert o.frame(6, false, true, 1_000)
+    assert gives(mut o, 1_000, [ORDER_ACK, 6])
+    assert o.frame(5, true, false, 2_000)
+    assert gives(mut o, 2_000, [ORDER_DECODE, 5, ORDER_DECODE, 6])
+}
+
+test "a first frame on video asks for a keyframe and waits for it" {
+    let o = Order.start()
+    assert o.frame(2, false, true, 0)
+    assert gives(mut o, 0, [ORDER_ACK, 2, ORDER_ASK, 0])
+    assert o.frame(1, true, false, 1_000)
+    assert gives(mut o, 1_000, [ORDER_DECODE, 1, ORDER_DECODE, 2])
+}
+
+test "when too many wait, the missing frame counts as lost" {
+    let o = running()
+    for id in 3..33u32 {
+        assert o.frame(id, false, true, 0)
+        assert gives(mut o, 0, [])
+    }
+    assert o.frame(33, false, true, 0)
+    assert gives(mut o, 0, [ORDER_DROP, 3, ORDER_ASK, 0, ORDER_ACK, 33])
+}
+
+test "a request for a keyframe is repeated after 500 ms, until it comes" {
+    let o = Order.start()
+    assert o.frame(1, false, false, 1_000)
+    assert gives(mut o, 1_000, [ORDER_DROP, 1, ORDER_ASK, 0])
+    o.tick(500_999)
+    assert gives(mut o, 500_999, [])
+    o.tick(501_000)
+    assert gives(mut o, 501_000, [ORDER_ASK, 0])
+    o.tick(501_001)
+    assert gives(mut o, 501_001, [])
+    assert o.frame(2, true, false, 600_000)
+    assert gives(mut o, 600_000, [ORDER_DECODE, 2])
+    o.tick(2_000_000)
+    assert gives(mut o, 2_000_000, [])
+}
+
+test "the same frame twice is ignored the second time" {
+    let o = running()
+    assert o.frame(3, false, true, 0)
+    assert !o.frame(3, false, true, 10)
+    assert gives(mut o, 10, [])
+    assert o.frame(2, false, true, 20)
+    assert gives(mut o, 20, [ORDER_DECODE, 2, ORDER_DECODE, 3])
+}
+
+test "a late frame is dropped and is no gap" {
+    let o = running()
+    assert o.frame(2, false, true, 0)
+    assert gives(mut o, 0, [ORDER_DECODE, 2])
+    assert o.frame(1, false, true, 10)
+    assert gives(mut o, 10, [ORDER_DROP, 1])
+    assert o.frame(3, false, true, 20)
+    assert gives(mut o, 20, [ORDER_DECODE, 3])
+}
+
+test "a keyframe on control goes ahead of frames that wait for a lost one" {
+    let o = running()
+    assert o.frame(3, false, true, 0)
+    assert o.frame(4, true, false, 10)
+    assert gives(mut o, 10, [ORDER_DECODE, 4, ORDER_DROP, 3])
+}
+
+test "frames that come in any order are decoded in order, and each has an end" (seed: u64, mut random: std.Tape) {
+    let o = Order.start()
+    let s = Step { what: 0, id: 0 }
+    // For each id: 0 not sent, 1 kept, 2 decoded, 3 dropped. And whether it was a keyframe.
+    let state: [u32; 256] = [0u32; 256]
+    let keys: [u32; 256] = [0u32; 256]
+    let now: u64 = 0
+    let newest: u64 = 0
+    let last: u32 = 0
+    let broken = true
+    for _ in 0..200u64 {
+        now += random.pick(30_000)
+        // Mostly the next one, some skipped, and some from before.
+        let id = match random.pick(8) { 0 => newest + 2 + random.pick(3), 1 => newest - std.num.min(newest, random.pick(6)), _ => newest + 1 }
+        if id == 0 || id > 255 { continue }
+        newest = std.num.max(newest, id)
+        let key = random.pick(12) == 0
+        if random.pick(6) == 0 { o.tick(now) }
+        let taken = o.frame(id.to_u32(), key, !key && random.pick(5) != 0, now)
+        assert taken || state[id] == 1
+        if taken && state[id] != 2 {
+            state[id] = 1
+            keys[id] = if key { 1 } else { 0 }
+        }
+        while o.next(now, mut s) {
+            match s.what {
+                ORDER_DECODE => {
+                    assert s.id > last
+                    // Only a keyframe, or the frame right after the last one.
+                    assert keys[s.id.to_u64()] == 1 || (!broken && s.id == last + 1)
+                    assert state[s.id.to_u64()] == 1
+                    state[s.id.to_u64()] = 2
+                    last = s.id
+                    broken = false
+                },
+                ORDER_DROP => {
+                    // One from before is dropped again when it comes again.
+                    assert state[s.id.to_u64()] == 1 || s.id.to_u64() == id
+                    if state[s.id.to_u64()] == 1 { state[s.id.to_u64()] = 3 }
+                },
+                ORDER_ACK => { assert state[s.id.to_u64()] == 1 },
+                ORDER_ASK => { broken = true },
+                _ => { assert false },
+            }
+        }
+        let kept: u32 = 0
+        for i in 0..256u64 { if state[i] == 1 { kept += 1 } }
+        assert kept <= 32
+    }
+}

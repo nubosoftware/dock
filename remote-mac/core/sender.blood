@@ -1,0 +1,160 @@
+/// What the host encodes and sends, and when it sends a picture again. The caller keeps the newest picture, the encoder and
+/// the timers. Only the newest picture counts: one that could not be encoded yet is replaced by the next.
+namespace rd
+
+/// How to encode a picture.
+@repr(C) @derive(Copy)
+pub struct Encode {
+    /// 1 for a keyframe.
+    pub key: u32
+    pub pad: u32
+    pub time_us: u64
+}
+
+/// What to do with an encoded picture.
+@repr(C) @derive(Copy)
+pub struct Placed {
+    pub id: u32
+    /// 0: do not send it. 1: on `control`. 2: on `video`.
+    pub lane: u32
+    /// Call `again` after this long, or 0.
+    pub again_us: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct Sender {
+    pub pacer: Pacer
+    /// When each frame was sent, by the last bits of its id. Far fewer are on their way at once.
+    pub sent_us: [u64; 128]
+    pub last_time_us: u64
+    /// Since when the picture is soft, or 0.
+    pub soft_since_us: u64
+    /// Goes up with each new picture.
+    pub serial: u32
+    /// How often the newest picture was sent again to make it sharper.
+    pub repeats: u32
+    /// 1 when there is a picture, and when it waits for the encoder.
+    pub has: u32
+    pub waiting: u32
+    /// 1 when the next one must be a keyframe, and when the one in the encoder is.
+    pub need_key: u32
+    pub was_key: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// After an encoder that failed, so that one that keeps failing does not keep the processor busy.
+priv const AGAIN_US: u64 = 50_000
+/// Larger frames, and keyframes with their CONFIG, stay reliable and in order on `control`.
+priv const MAX_VIDEO: u64 = 65_536
+/// A page of text looks sharp below this error (45 dB), in hundredths.
+priv const SHARP: u32 = 200
+priv const UNKNOWN_ERROR: u32 = 0xffff_ffff
+priv const SHARPER_US: u64 = 33_000
+/// About three seconds, for a picture that never gets there.
+priv const MAX_REPEATS: u32 = 90
+
+pub fn Sender.start(bitrate: u32) -> Sender {
+    Sender {
+        pacer: Pacer.start(bitrate), sent_us: [0u64; 128], last_time_us: 0, soft_since_us: 0, serial: 0, repeats: 0,
+        has: 0, waiting: 0, need_key: 1, was_key: 0, width: 0, height: 0,
+    }
+}
+
+/// There is a new picture. True when it takes the place of one that was never encoded.
+pub fn Sender.picture(mut s: Sender) -> bool {
+    let replaced = s.waiting != 0
+    s.has = 1
+    s.waiting = 1
+    s.serial = s.serial.wrapping_add(1)
+    s.repeats = 0
+    s.soft_since_us = 0
+    replaced
+}
+
+/// The capture stopped, so its last picture is not the screen any more.
+pub fn Sender.forget(mut s: Sender) {
+    s.has = 0
+    s.waiting = 0
+}
+
+/// The viewer cannot decode without a keyframe.
+pub fn Sender.want_key(mut s: Sender) { s.need_key = 1 }
+
+/// Sends the newest picture once more, because a still screen gives no new one. True when it waits again now.
+pub fn Sender.again(mut s: Sender) -> bool {
+    if s.has == 0 || s.waiting != 0 { return false }
+    s.waiting = 1
+    true
+}
+
+/// The same after `sharpness`, unless something else was sent or came meanwhile.
+pub fn Sender.sharper(mut s: Sender, serial: u32) -> bool {
+    if s.serial != serial || !s.again() { return false }
+    s.repeats += 1
+    true
+}
+
+/// True when the newest picture goes to the encoder now. `encoded` must follow.
+pub fn Sender.begin(mut s: Sender, captured_us: u64, width: u32, height: u32, mut e: Encode) -> bool {
+    if s.waiting == 0 || !s.pacer.begin() { return false }
+    s.waiting = 0
+    if s.width != width || s.height != height { s.need_key = 1 }
+    s.width = width
+    s.height = height
+    // The encoder needs rising times, and a picture sent again has a newer time than its capture.
+    s.last_time_us = std.num.max(captured_us, s.last_time_us + 1)
+    s.was_key = s.need_key
+    s.need_key = 0
+    e.key = s.was_key
+    e.time_us = s.last_time_us
+    true
+}
+
+/// The encoder is done. `result`: 0 it gave nothing, 1 good, 2 its frame cannot be read. `sync`: it made a keyframe.
+/// `udp`: there is a `video` channel.
+pub fn Sender.encoded(mut s: Sender, result: u32, sync: bool, len: u64, udp: bool, now_us: u64, mut p: Placed) {
+    p.id = s.pacer.finish(result != 1)
+    p.lane = 0
+    p.again_us = 0
+    if p.id == 0 {
+        // The viewer misses a frame that cannot be read, and nothing when there was none.
+        if s.was_key != 0 || result != 0 { s.need_key = 1 }
+        p.again_us = AGAIN_US
+        return
+    }
+    s.sent_us[(p.id & 127).to_u64()] = now_us
+    if udp && !sync && len <= MAX_VIDEO {
+        p.lane = 2
+        return
+    }
+    p.lane = 1
+    s.pacer.reliable(p.id)
+}
+
+/// At a low bit rate the first picture after a large change, such as another tab, is soft. Each frame after it adds detail,
+/// but a still screen gives none, so the same picture is sent again until it is sharp. `error` is how far the frame is from
+/// the picture (mean squared, in hundredths), or the highest number when the encoder does not say. Returns when to call
+/// `sharper`, or 0.
+pub fn Sender.sharpness(mut s: Sender, error: u32, now_us: u64) -> u64 {
+    if error == UNKNOWN_ERROR || error <= SHARP || s.repeats >= MAX_REPEATS {
+        s.soft_since_us = 0
+        return 0
+    }
+    if s.soft_since_us == 0 { s.soft_since_us = now_us }
+    SHARPER_US
+}
+
+/// Takes an acknowledgement. `frame_time_us` is the time in it. Bit 0: it counts. Bit 1: the bit rate changed.
+pub fn Sender.ack(mut s: Sender, id: u32, frame_time_us: u64, now_us: u64) -> u32 {
+    let old = s.pacer.bitrate
+    if frame_time_us > now_us || !s.pacer.ack(id, s.sent_us[(id & 127).to_u64()], now_us) { return 0 }
+    if s.pacer.bitrate != old { 3 } else { 1 }
+}
+
+/// Call this now and then while there is a `video` channel. Bit 0: frames were lost. Bit 1: the bit rate changed.
+pub fn Sender.lost(mut s: Sender, now_us: u64) -> u32 {
+    let old = s.pacer.bitrate
+    if s.pacer.lost(now_us) == 0 { return 0 }
+    if s.pacer.bitrate != old { 3 } else { 1 }
+}
