@@ -291,11 +291,14 @@ final class RelayHost {
         }
     }
 
+    /// Together with the host, whose goodbye leaves through these: they stay open a moment longer than it takes.
     func stop() {
-        bridges.values.forEach { $0.cancel() }
-        let all = paths.values
+        let open = Array(bridges.values), all = Array(paths.values)
         paths = [:]; heldRejects = [:]
-        all.forEach { $0.close() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            open.forEach { $0.cancel() }
+            all.forEach { $0.close() }
+        }
     }
 }
 

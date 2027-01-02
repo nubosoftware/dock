@@ -246,5 +246,8 @@ t = Try(v, h, nil); func reason() -> String? { h.statuses.first { $0.hasPrefix("
 wait(30) { reason() != nil }
 ok(reason() != nil, "the host shows why a UDP session failed its check: \(reason() ?? "nothing"), statuses \(h.statuses)")
 t.end(h); Viewer.testForgesFingerprint = false
-v.account.disconnect(); h.account.disconnect(); h.host!.stop(); server.terminate(); server.waitUntilExit()
+// The goodbye leaves through the same path, in the order in which the app turns sharing off.
+t = Try(v, h, nil).settle(); let over = t.route; h.door.stop(); h.host!.stop(); h.host = nil; wait(5) { t.why != nil || t.lost > 0 }
+ok(over == .udp && t.lost == 0 && t.why?.contains("turned off") == true, "sharing turned off during a UDP session: \(t.text), lost \(t.lost)")
+v.account.disconnect(); h.account.disconnect(); server.terminate(); server.waitUntilExit()
 print(bad == 0 ? "ALL OK" : "\(bad) FAILED"); exit(bad == 0 ? 0 : 1)

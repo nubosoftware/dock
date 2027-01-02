@@ -71,11 +71,20 @@ final class Peer {
         closed = true
         let c = connection
         if last.isEmpty { c.cancel() } else {
-            c.send(content: last, completion: .contentProcessed { _ in c.cancel() })
-            // A dead connection never takes it.
+            c.send(content: last, completion: .contentProcessed { _ in })
+            Self.discard(c)
+            // A dead connection never ends by itself.
             queue.asyncAfter(deadline: .now() + 1) { c.cancel() }
         }
         onClose(why)
+    }
+
+    /// Reads on without looking until the viewer has closed. Ending with unread data resets the connection, and a viewer
+    /// that has not read the goodbye by then never gets it.
+    private static func discard(_ c: NWConnection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, done, e in
+            if done || e != nil { c.cancel() } else { discard(c) }
+        }
     }
 
     private func readHeader() {
