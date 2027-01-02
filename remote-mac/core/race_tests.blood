@@ -1,0 +1,450 @@
+namespace rd
+
+/// Takes every step there is now, and compares them with pairs of what and id.
+priv fn does(mut r: Race, want: [u32]) -> bool {
+    let s = Step { what: 0, id: 0 }
+    let i: u64 = 0
+    while r.next(mut s) {
+        if i + 2 > want.len() || s.what != want[i] || s.id != want[i + 1] { return false }
+        i += 2
+    }
+    i == want.len()
+}
+
+priv fn rests(mut r: Race) -> bool {
+    let s = Step { what: 0, id: 0 }
+    !r.next(mut s)
+}
+
+priv const SEC: u64 = 1_000_000
+
+/// Direct and the service both tried, from time 0.
+priv fn both() -> Race {
+    let r = Race.start(false)
+    r.begin(true, true, 0, 0)
+    let _ = does(mut r, [RACE_VIEW, DIRECT, RACE_CONNECT, 1])
+    r
+}
+
+/// The same with an offered UDP path.
+priv fn offered() -> Race {
+    let r = both()
+    r.seat(true, 0)
+    let _ = does(mut r, [RACE_OFFER, 0])
+    r
+}
+
+/// No direct address, and the relay is being joined.
+priv fn joining() -> Race {
+    let r = Race.start(false)
+    r.begin(false, true, 0, 0)
+    r.seat(false, 0)
+    let _ = does(mut r, [RACE_CONNECT, 1, RACE_JOIN, 0])
+    r
+}
+
+/// Connected directly at time 0.
+priv fn connected() -> Race {
+    let r = Race.start(false)
+    r.begin(true, false, 0, 0)
+    r.connected(DIRECT, 0)
+    let _ = does(mut r, [RACE_VIEW, DIRECT, RACE_WON, DIRECT])
+    r
+}
+
+test "a direct address and the service are tried together" {
+    let r = Race.start(false)
+    r.begin(true, true, 0, 0)
+    assert does(mut r, [RACE_VIEW, DIRECT, RACE_CONNECT, 1])
+    assert r.due() == 3 * SEC
+}
+
+test "without the service, only the direct address is tried" {
+    let r = Race.start(false)
+    r.begin(true, false, 0, 0)
+    assert does(mut r, [RACE_VIEW, DIRECT])
+    assert r.due() == 0
+    r.closed(DIRECT, true, 0)
+    assert does(mut r, [RACE_END, WHY_VIEWER])
+}
+
+test "without an address and without the service, it ends at once" {
+    let r = Race.start(false)
+    r.begin(false, false, 0, 0)
+    assert does(mut r, [RACE_END, WHY_RELAY])
+    let a = Race.start(true)
+    a.begin(true, false, 0, 0)
+    assert does(mut a, [RACE_END, WHY_RELAY])
+}
+
+test "always the relay: nothing direct, no UDP and no head start" {
+    let r = Race.start(true)
+    r.begin(true, true, 0, 0)
+    assert does(mut r, [RACE_CONNECT, 0])
+    assert r.due() == 0
+    r.seat(true, 0)
+    assert does(mut r, [RACE_JOIN, 0])
+}
+
+test "direct wins, and the rest is closed" {
+    let r = offered()
+    r.connected(DIRECT, SEC)
+    assert does(mut r, [RACE_DROP_UDP, 0, RACE_WON, DIRECT])
+    assert r.due() == 0
+    // What the service or the path says afterwards changes nothing.
+    r.seat(true, SEC)
+    r.refused(true, SEC)
+    r.udp_open(SEC)
+    r.udp_failed(SEC)
+    r.relay_open()
+    r.relay_failed(true, SEC)
+    r.tick(9 * SEC)
+    assert rests(mut r)
+}
+
+test "an open UDP path waits a second for direct, and then both race" {
+    let r = offered()
+    r.udp_open(SEC)
+    assert rests(mut r) && r.due() == 2 * SEC
+    r.tick(2 * SEC - 1)
+    assert rests(mut r)
+    r.tick(2 * SEC)
+    assert does(mut r, [RACE_VIEW, UDP])
+    r.connected(UDP, 2 * SEC)
+    assert does(mut r, [RACE_CLOSE, DIRECT, RACE_WON, UDP])
+    r.connected(DIRECT, 2 * SEC)
+    r.closed(DIRECT, true, 2 * SEC)
+    assert rests(mut r)
+}
+
+test "direct wins while UDP is connecting" {
+    let r = offered()
+    r.udp_open(0)
+    r.tick(SEC)
+    let _ = does(mut r, [RACE_VIEW, UDP])
+    r.connected(DIRECT, SEC)
+    assert does(mut r, [RACE_CLOSE, UDP, RACE_DROP_UDP, 0, RACE_WON, DIRECT])
+}
+
+test "an open UDP path is used at once when direct has failed" {
+    let r = offered()
+    r.udp_open(0)
+    r.closed(DIRECT, true, 0)
+    assert does(mut r, [RACE_VIEW, UDP])
+    assert r.due() == 3 * SEC
+    let q = offered()
+    q.closed(DIRECT, true, 0)
+    assert rests(mut q)
+    q.udp_open(0)
+    assert does(mut q, [RACE_VIEW, UDP])
+}
+
+test "the relay is joined once nothing direct is left" {
+    let r = offered()
+    r.udp_failed(0)
+    assert rests(mut r)
+    r.closed(DIRECT, true, 0)
+    assert does(mut r, [RACE_JOIN, 0])
+    r.relay_open()
+    assert does(mut r, [RACE_VIEW, RELAY])
+    r.connected(RELAY, 0)
+    assert does(mut r, [RACE_WON, RELAY])
+    r.relay_failed(true, SEC)
+    assert rests(mut r)
+}
+
+test "after the head start, what has not connected is closed and the relay is joined" {
+    let r = offered()
+    r.udp_open(2 * SEC + 500_000)
+    assert r.due() == 3 * SEC
+    r.tick(3 * SEC)
+    assert does(mut r, [RACE_CLOSE, DIRECT, RACE_DROP_UDP, 0, RACE_JOIN, 0])
+}
+
+test "after the head start, the seat may still come, without UDP" {
+    let r = both()
+    r.tick(3 * SEC)
+    assert does(mut r, [RACE_CLOSE, DIRECT])
+    r.seat(true, 4 * SEC)
+    assert does(mut r, [RACE_JOIN, 0])
+}
+
+test "a UDP path that fails while connecting leads to the relay" {
+    let r = offered()
+    r.closed(DIRECT, true, 0)
+    r.udp_open(0)
+    let _ = does(mut r, [RACE_VIEW, UDP])
+    let q = r
+    r.udp_failed(0)
+    assert does(mut r, [RACE_CLOSE, UDP, RACE_JOIN, 0])
+    q.closed(UDP, true, 0)
+    assert does(mut q, [RACE_DROP_UDP, 0, RACE_JOIN, 0])
+}
+
+test "a refusal waits for direct" {
+    let r = offered()
+    r.refused(false, 0)
+    assert does(mut r, [RACE_DROP_UDP, 0])
+    let q = r
+    r.connected(DIRECT, 0)
+    assert does(mut r, [RACE_WON, DIRECT])
+    q.closed(DIRECT, true, 0)
+    assert does(mut q, [RACE_END, WHY_RELAY])
+}
+
+test "a direct try without an answer is closed before a refusal is told" {
+    let r = offered()
+    r.refused(false, 0)
+    let _ = does(mut r, [RACE_DROP_UDP, 0])
+    r.tick(3 * SEC)
+    assert does(mut r, [RACE_CLOSE, DIRECT, RACE_END, WHY_RELAY])
+}
+
+test "closing the window between two tries ends the wait" {
+    let r = connected()
+    r.closed(DIRECT, true, 0)
+    let _ = does(mut r, [RACE_LOST, WHY_VIEWER])
+    r.cancel()
+    assert does(mut r, [RACE_END, WHY_USER]) && r.due() == 0
+    r.tick(99 * SEC)
+    assert rests(mut r)
+}
+
+test "a refusal while the relay is joined ends it" {
+    let r = joining()
+    r.refused(false, 0)
+    assert does(mut r, [RACE_END, WHY_RELAY])
+    let q = joining()
+    q.relay_failed(false, 0)
+    assert does(mut q, [RACE_END, WHY_RELAY])
+}
+
+test "the first try is not repeated" {
+    let r = joining()
+    r.relay_open()
+    let _ = does(mut r, [RACE_VIEW, RELAY])
+    r.closed(RELAY, true, 0)
+    assert does(mut r, [RACE_END, WHY_VIEWER])
+}
+
+test "a lost session is made again after one to ten seconds" {
+    let r = connected()
+    r.closed(DIRECT, true, 5 * SEC)
+    assert does(mut r, [RACE_LOST, WHY_VIEWER])
+    assert r.due() == 6 * SEC
+    r.tick(6 * SEC - 1)
+    assert rests(mut r)
+    r.tick(6 * SEC)
+    assert does(mut r, [RACE_BEGIN, 0]) && r.due() == 0
+    r.begin(true, true, 6 * SEC, 0xffff_ffff)
+    assert does(mut r, [RACE_VIEW, DIRECT, RACE_CONNECT, 1])
+    r.refused(false, 6 * SEC)
+    r.closed(DIRECT, true, 6 * SEC)
+    assert does(mut r, [RACE_LOST, WHY_RELAY])
+    assert r.due() > 6 * SEC && r.due() <= 16 * SEC
+}
+
+test "a lost session is not made again when the other Mac does not want it" {
+    let r = connected()
+    r.closed(DIRECT, false, SEC)
+    assert does(mut r, [RACE_END, WHY_VIEWER])
+    let q = connected()
+    q.closed(DIRECT, true, SEC)
+    q.tick(99 * SEC)
+    let _ = does(mut q, [RACE_LOST, WHY_VIEWER, RACE_BEGIN, 0])
+    q.begin(false, true, 99 * SEC, 0)
+    q.refused(true, 99 * SEC)
+    assert does(mut q, [RACE_CONNECT, 1, RACE_END, WHY_RELAY])
+}
+
+test "waits grow to ten seconds, and start again after a session that lasted" {
+    let r = connected()
+    r.closed(DIRECT, true, SEC)
+    let now = SEC
+    let longest: u64 = 0
+    for _ in 0..8 {
+        let _ = does(mut r, [RACE_LOST, WHY_VIEWER])
+        now = r.due()
+        r.tick(now)
+        // As random as makes the sixth wait the longest it can be.
+        r.begin(true, false, now, 59_000)
+        let _ = does(mut r, [RACE_BEGIN, 0, RACE_VIEW, DIRECT])
+        r.closed(DIRECT, true, now)
+        longest = std.num.max(longest, r.due() - now)
+    }
+    assert longest == 10 * SEC
+    let _ = does(mut r, [RACE_LOST, WHY_VIEWER])
+    now = r.due()
+    r.tick(now)
+    r.begin(true, false, now, 59_000)
+    r.connected(DIRECT, now)
+    r.closed(DIRECT, true, now + 30 * SEC)
+    assert r.due() - (now + 30 * SEC) <= 2 * SEC
+}
+
+test "the UDP path of a running session may fail first" {
+    let r = offered()
+    r.closed(DIRECT, true, 0)
+    r.udp_open(0)
+    r.connected(UDP, 0)
+    assert does(mut r, [RACE_VIEW, UDP, RACE_WON, UDP])
+    r.udp_failed(SEC)
+    assert rests(mut r)
+    r.closed(UDP, true, SEC)
+    assert does(mut r, [RACE_LOST, WHY_VIEWER])
+}
+
+test "closing the window ends it for good, whatever was decided" {
+    let r = Race.start(false)
+    r.begin(true, true, 0, 0)
+    r.cancel()
+    assert does(mut r, [RACE_END, WHY_USER])
+    r.cancel()
+    r.begin(true, true, 0, 0)
+    r.seat(true, 0)
+    r.connected(DIRECT, 0)
+    r.tick(99 * SEC)
+    assert rests(mut r) && r.due() == 0
+}
+
+test "an answer that comes between two tries is ignored" {
+    let r = connected()
+    r.closed(DIRECT, true, 0)
+    let _ = does(mut r, [RACE_LOST, WHY_VIEWER])
+    r.seat(true, 0)
+    r.refused(true, 0)
+    r.udp_open(0)
+    r.relay_open()
+    assert rests(mut r) && r.due() > 0
+}
+
+/// Plays the app: what is open there is only what the steps opened, and it reports only on that.
+test "whatever happens, one path wins and nothing is left open" (seed: u64, mut random: std.Tape) {
+    for _ in 0..30 {
+        let r = Race.start(random.pick(5) == 0)
+        let now: u64 = 1
+        let views = [false; 4]
+        let path = false
+        let asked = false
+        let relay = false
+        let won: u32 = 0
+        let ended = false
+        r.begin(random.pick(4) != 0, random.pick(4) != 0, now, random.pick(1_000_000).to_u32())
+        for _ in 0..60 {
+            let s = Step { what: 0, id: 0 }
+            while r.next(mut s) {
+                assert !ended
+                match s.what {
+                    RACE_BEGIN => {
+                        assert won == 0 && !views[1] && !views[2] && !views[3] && !path && !relay
+                        r.begin(random.pick(4) != 0, random.pick(4) != 0, now, random.pick(1_000_000).to_u32())
+                    },
+                    RACE_VIEW => {
+                        assert won == 0 && !views[s.id.to_u64()]
+                        assert s.id != UDP || path
+                        assert s.id != RELAY || (relay && !views[1] && !views[2] && !path)
+                        views[s.id.to_u64()] = true
+                    },
+                    RACE_CONNECT => {
+                        assert !asked && won == 0
+                        asked = true
+                    },
+                    RACE_OFFER => {
+                        assert !path && won == 0
+                        path = true
+                    },
+                    RACE_JOIN => {
+                        assert !relay && won == 0 && !views[1] && !views[2] && !path
+                        relay = true
+                    },
+                    RACE_CLOSE => {
+                        assert views[s.id.to_u64()] && won == 0
+                        views[s.id.to_u64()] = false
+                    },
+                    RACE_DROP_UDP => {
+                        assert path
+                        path = false
+                    },
+                    RACE_WON => {
+                        assert won == 0 && views[s.id.to_u64()]
+                        won = s.id
+                        for i in 1..4u64 { assert views[i] == (i == won.to_u64()) }
+                        assert path == (won == UDP)
+                    },
+                    _ => {
+                        assert s.what == RACE_LOST || s.what == RACE_END
+                        ended = s.what == RACE_END
+                        views = [false; 4]
+                        path = false
+                        asked = false
+                        relay = false
+                        won = 0
+                    },
+                }
+            }
+            if ended { break }
+            // It always waits for something: a viewer, the service, the path, the relay or the time.
+            assert r.due() > 0 || views[1] || views[2] || views[3] || asked || relay || path
+            now += random.pick(1_500_000)
+            let i = 1 + random.pick(3)
+            match random.pick(9) {
+                0 => { if views[i] && won == 0 { r.connected(i.to_u32(), now) } },
+                1 => { if views[i] && random.pick(3) == 0 {
+                    views[i] = false
+                    r.closed(i.to_u32(), random.pick(4) != 0, now)
+                } },
+                2 => { if asked { r.seat(random.pick(3) != 0, now) } },
+                3 => { if asked && random.pick(3) == 0 { r.refused(random.pick(4) == 0, now) } },
+                4 => { if path { r.udp_open(now) } },
+                5 => { if path && random.pick(3) == 0 {
+                    path = false
+                    r.udp_failed(now)
+                } },
+                6 => { if relay { r.relay_open() } },
+                7 => { if relay && won == 0 && random.pick(4) == 0 { r.relay_failed(random.pick(4) == 0, now) } },
+                _ => { if random.pick(20) == 0 { r.cancel() } },
+            }
+            if r.due() > 0 && now >= r.due() {
+                r.tick(now)
+                // Otherwise the caller's timer would fire again and again.
+                assert r.due() == 0 || r.due() > now
+            }
+        }
+    }
+}
+
+test "the host tells the viewer that it cannot join the relay" {
+    let a = Answer.start()
+    assert a.relay_ended(true)
+    assert a.over() && !a.relay_ended(true)
+}
+
+test "a relay that ends as usual is no refusal" {
+    let a = Answer.start()
+    assert !a.relay_ended(false) && a.over()
+}
+
+test "a refusal is held back while UDP may still open" {
+    let a = Answer.start()
+    a.udp_started()
+    assert !a.relay_ended(true) && !a.over()
+    let b = a
+    assert a.udp_ended() && a.over() && !a.udp_ended()
+    b.udp_opened()
+    assert !b.over() && !b.udp_ended() && b.over()
+}
+
+test "once UDP is open, the end of the relay means nothing" {
+    let a = Answer.start()
+    a.udp_started()
+    a.udp_opened()
+    assert !a.relay_ended(true) && !a.over()
+    assert !a.udp_ended() && a.over()
+}
+
+test "UDP that fails first leaves the relay" {
+    let a = Answer.start()
+    a.udp_started()
+    assert !a.udp_ended() && !a.over()
+    assert a.relay_ended(true) && a.over()
+}

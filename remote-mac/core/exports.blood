@@ -143,3 +143,75 @@ pub fn sender_ack(mut s: rd.Sender, id: u32, frame_time_us: u64, now_us: u64) ->
 
 @export("rd_sender_lost")
 pub fn sender_lost(mut s: rd.Sender, now_us: u64) -> u32 { s.lost(now_us) }
+
+@export("rd_address")
+pub fn address(src: [u8], mut a: rd.Address) -> u32 { flag(rd.address(src, mut a)) }
+
+@export("rd_candidate")
+pub fn candidate(src: [u8]) -> u32 { rd.candidate(src) }
+
+@export("rd_fingerprint")
+pub fn fingerprint(sdp: [u8], mut out: [u8]) -> u32 { flag(rd.fingerprint(sdp, mut out)) }
+
+@export("rd_description")
+pub fn description(sdp: [u8], mut out: [u8]) -> u64 { rd.description(sdp, mut out) }
+
+@export("rd_race_start")
+pub fn race_start(always_relay: u32, mut r: rd.Race) { r = rd.Race.start(always_relay != 0) }
+
+@export("rd_race_begin")
+pub fn race_begin(mut r: rd.Race, direct: u32, online: u32, now_us: u64, random: u32) { r.begin(direct != 0, online != 0, now_us, random) }
+
+@export("rd_race_seat")
+pub fn race_seat(mut r: rd.Race, stun: u32, now_us: u64) { r.seat(stun != 0, now_us) }
+
+@export("rd_race_refused")
+pub fn race_refused(mut r: rd.Race, final: u32, now_us: u64) { r.refused(final != 0, now_us) }
+
+@export("rd_race_relay_failed")
+pub fn race_relay_failed(mut r: rd.Race, final: u32, now_us: u64) { r.relay_failed(final != 0, now_us) }
+
+@export("rd_race_relay_open")
+pub fn race_relay_open(mut r: rd.Race) { r.relay_open() }
+
+@export("rd_race_udp_open")
+pub fn race_udp_open(mut r: rd.Race, now_us: u64) { r.udp_open(now_us) }
+
+@export("rd_race_udp_failed")
+pub fn race_udp_failed(mut r: rd.Race, now_us: u64) { r.udp_failed(now_us) }
+
+@export("rd_race_connected")
+pub fn race_connected(mut r: rd.Race, route: u32, now_us: u64) { r.connected(route, now_us) }
+
+@export("rd_race_closed")
+pub fn race_closed(mut r: rd.Race, route: u32, may_return: u32, now_us: u64) { r.closed(route, may_return != 0, now_us) }
+
+@export("rd_race_tick")
+pub fn race_tick(mut r: rd.Race, now_us: u64) { r.tick(now_us) }
+
+@export("rd_race_due")
+pub fn race_due(r: rd.Race) -> u64 { r.due() }
+
+@export("rd_race_cancel")
+pub fn race_cancel(mut r: rd.Race) { r.cancel() }
+
+@export("rd_race_next")
+pub fn race_next(mut r: rd.Race, mut s: rd.Step) -> u32 { flag(r.next(mut s)) }
+
+@export("rd_answer_start")
+pub fn answer_start(mut a: rd.Answer) { a = rd.Answer.start() }
+
+@export("rd_answer_udp_started")
+pub fn answer_udp_started(mut a: rd.Answer) { a.udp_started() }
+
+@export("rd_answer_udp_opened")
+pub fn answer_udp_opened(mut a: rd.Answer) { a.udp_opened() }
+
+@export("rd_answer_relay_ended")
+pub fn answer_relay_ended(mut a: rd.Answer, failed: u32) -> u32 { flag(a.relay_ended(failed != 0)) }
+
+@export("rd_answer_udp_ended")
+pub fn answer_udp_ended(mut a: rd.Answer) -> u32 { flag(a.udp_ended()) }
+
+@export("rd_answer_over")
+pub fn answer_over(a: rd.Answer) -> u32 { flag(a.over()) }

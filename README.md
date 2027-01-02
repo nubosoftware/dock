@@ -146,7 +146,7 @@ There is more in [the app's README](remote-mac/README.md#limits).
 
 ## What is where
 
-The app is Swift, with a small core in [Blood](https://github.com/anomalyco/blood) for the message format and video pacing. The core has no macOS code, so that a Windows app can use it too.
+The app is Swift, with a small core in [Blood](https://github.com/anomalyco/blood) for the message format, the video pacing and the choice of the path between the Macs. The core has no macOS code, so that a Windows app can use it too.
 
 | Folder | What |
 |---|---|

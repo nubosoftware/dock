@@ -5,6 +5,9 @@ enum { MSG_CONFIG = 1, MSG_FRAME = 2, MSG_ACK = 3, MSG_EVENT = 4, MSG_KEY_REQUES
 enum { BYE_STOPPED = 1, BYE_REPLACED = 2, BYE_REMOVED = 3, BYE_DISCONNECTED = 4, BYE_CAPTURE = 5 };
 // What `rd_order_next` says, the same as in core/order.blood.
 enum { ORDER_DECODE = 1, ORDER_DROP = 2, ORDER_ACK = 3, ORDER_ASK = 4 };
+// What `rd_race_next` says, and why it ended, the same as in core/race.blood.
+enum { RACE_BEGIN = 1, RACE_VIEW = 2, RACE_CONNECT = 3, RACE_OFFER = 4, RACE_JOIN = 5, RACE_CLOSE = 6, RACE_DROP_UDP = 7, RACE_WON = 8, RACE_LOST = 9, RACE_END = 10 };
+enum { WHY_USER = 0, WHY_VIEWER = 1, WHY_RELAY = 2 };
 // Flags of COVER.
 enum { COVER_OFF = 0, COVER_ON = 1, COVER_LEAVE = 2 };
 enum { IN_MOVE = 1, IN_BUTTON_DOWN = 2, IN_BUTTON_UP = 3, IN_KEY_DOWN = 4, IN_KEY_UP = 5, IN_SCROLL = 6 };

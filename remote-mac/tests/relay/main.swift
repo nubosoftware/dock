@@ -110,6 +110,7 @@ _ = late.settle(16); ok(late.route == nil && late.why!.contains("peer_timeout"),
 
 h.account.disconnect(); wait(3) { v.account.devices.first { $0.id == h.trust.identity.id }?.online == false }
 t = Try(v, h, nil).settle(); ok(t.why!.contains("(offline)"), "host offline: \(t.text)")
+t = Try(v, h, .hostPort(host: "192.0.2.1", port: 47100)).settle(); ok(t.why!.hasPrefix("No direct connection") && t.why!.contains("(offline)"), "host offline, and its address does not answer: \(t.text)")
 v.account.disconnect(); server.terminate(); server.waitUntilExit()
 t = Try(v, h, at(47151)).settle(); ok(t.route == .direct && t.frames > 30, "direct with the backend off: \(t.text)"); t.c.cancel()
 t = Try(v, h, nil, always: true).settle(); ok(t.why!.contains("no_server"), "relay with the backend off: \(t.text)")
