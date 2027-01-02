@@ -157,7 +157,7 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
     private let work = DispatchQueue(label: "com.nubosoftware.dock.files", qos: .userInitiated)
     private let lock = NSLock()
     // Under `lock`. The core says what is next, and whether it is over.
-    private var core = rd_Fetch(), why = "", _wanted = false
+    private var core = rd_Fetch(), why = "", _wanted = false, _taken = false
     // On `work`.
     private var file: Int32 = -1
 
@@ -198,6 +198,11 @@ final class FileFetch: NSObject, NSPasteboardItemDataProvider {
 
     /// Somebody pasted or dropped them.
     func want() { locked { _wanted = true }; start() }
+    /// The list of a drag on the host. Set before anybody else has this.
+    var dragged = false
+    /// The user took the dragged files to this Mac.
+    func take() { locked { _taken = true } }
+    var taken: Bool { locked { _taken } }
     /// Waits until they are there. Not on the main thread.
     func finish() -> Bool { want(); while !over { usleep(20_000) }; return state == .done }
 

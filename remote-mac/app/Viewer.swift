@@ -182,7 +182,7 @@ final class Viewer {
     }
     func drop(_ files: [URL], x: UInt32, y: UInt32) { act { $0.clipboard?.offer({ files }, at: rd_Spot(x: x, y: y)) } }
     /// This Mac goes on with a drag that began on the host.
-    func takeOver(_ f: FileFetch) { queue.async { self.inOrder { self.peer?.send(kind: MSG_DRAG, id: f.id) } } }
+    func takeOver(_ f: FileFetch) { f.take(); queue.async { self.inOrder { self.peer?.send(kind: MSG_DRAG, id: f.id) } } }
 
     private func inOrder(_ f: @escaping () -> Void) { if heldBack != nil { heldBack?.append(f) } else { f() } }
     private func letGo() {
@@ -457,7 +457,7 @@ final class RemoteView: NSView {
         viewer.onPointer = { [weak self] p, _ in DispatchQueue.main.async { self?.hostMoved(p) } }
         viewer.onShape = { [weak self] image, s in DispatchQueue.main.async { self?.shapeChanged(image, s) } }
         viewer.onPicture = { [weak self] image, _ in self?.show(image) }
-        viewer.onDrag = { [weak self] f in DispatchQueue.main.async { if let self, self.pressed { self.dragged = f } else { f.fail("") } } }
+        viewer.onDrag = { [weak self] f in DispatchQueue.main.async { [weak f] in guard let f else { return }; if let self, self.pressed { self.dragged = f } else { f.fail("") } } }
         registerForDraggedTypes([.fileURL])
     }
 

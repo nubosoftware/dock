@@ -208,7 +208,14 @@ final class Clipboard {
 
     /// Dropped files are fetched at once. Dragged ones only when the user takes them to this Mac.
     private func arrived(_ list: FileList, _ id: UInt32, _ spot: rd_Spot?) {
-        guard let spot else { if let onDrag { onDrag(fetch(list, id)) }; return }
+        guard let spot else {
+            guard let onDrag else { return }
+            // One pointer drags one thing. Without this, lists that never end would all stay until the session does.
+            fetches.filter { $0.dragged && !$0.taken }.forEach { $0.fail("") }
+            let f = fetch(list, id)
+            f.dragged = true
+            return onDrag(f)
+        }
         guard onDrop != nil else { return }
         let f = fetch(list, id)
         f.onDone = { [weak self, weak f] in self?.queue.async { if let f { self?.onDrop?(f.places, spot) } } }
@@ -216,16 +223,18 @@ final class Clipboard {
     }
 
     private func promise(_ list: FileList, _ id: UInt32) {
-        let send = send, queue = queue, f = fetch(list, id)
+        let send = send, queue = queue, total = list.total
+        // Lists wait here while the main thread is busy, so only the newest may be held.
+        weak let waiting = fetch(list, id)
         // The program that pastes is answered on the main thread, so the promise is made there. This queue never waits for that thread.
         DispatchQueue.main.async { [weak self, board] in
             // Something newer may have come meanwhile.
-            guard let self, queue.sync(execute: { self.newest == id && !f.over }) else { return queue.async { send(Int(MSG_CLIP_ACK), 0, id, Data()) } }
+            guard let self, let f = waiting, queue.sync(execute: { self.newest == id && !f.over }) else { return queue.async { send(Int(MSG_CLIP_ACK), 0, id, Data()) } }
             let change = f.promise(on: board)
             queue.async {
                 self.seen = max(self.seen, change)
                 send(Int(MSG_CLIP_ACK), 0, id, Data())
-                if list.total <= FileFetch.early { f.start() }
+                if total <= FileFetch.early { f.start() }
             }
         }
     }
