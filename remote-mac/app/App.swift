@@ -67,6 +67,11 @@ final class Model: ObservableObject {
     /// Opens at login and stays awake on power, so that this Mac can be reached when nobody is there.
     @Published var unattended = UserDefaults.standard.bool(forKey: "unattended")
     @Published var unattendedStatus = ""
+    /// The tests replace these two.
+    var vault: Vault = KeychainVault()
+    var loginItem: (on: () -> Bool, waits: () -> Bool, set: (Bool) throws -> Void) = ({ LoginItem.on }, { LoginItem.waits }, { try LoginItem.set($0) })
+    /// Wanted here, and macOS will do it: it can also be switched off in System Settings.
+    var opensAtLogin: Bool { unattended && loginItem.on() }
     @Published var connectedViewer: String?
     private let awake = Awake()
     let updates = Updates()
@@ -100,13 +105,13 @@ final class Model: ObservableObject {
         updates.close = { [weak self] in self?.connector == nil && self?.host?.closeIfIdle() != false }
         updates.reopen = { [weak self] in if self?.host != nil { self?.stopSharing(); self?.share() } }
         updates.onChange = { [weak self] in self?.objectWillChange.send() }
-        do { use(try Trust(vault: KeychainVault())) } catch { return fail(error.localizedDescription) }
+        do { use(try Trust(vault: vault)) } catch { return fail(error.localizedDescription) }
         browse(serviceType) { [weak self] in self?.nearby = $0 }
         if UserDefaults.standard.bool(forKey: "signedIn"), let a = makeAccount() { a.connect() }
         // The user may come back from System Settings.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.checkShortcuts() }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.account?.refresh() }
-        if unattended && !LoginItem.on { unattendedStatus = LoginItem.waits ? "Allow Nubo Dock under General > Login Items & Extensions." : "It no longer opens at login. Turn this off and on again." }
+        if unattended && !loginItem.on() { unattendedStatus = loginItem.waits() ? "Allow Nubo Dock under General > Login Items & Extensions." : "It no longer opens at login. Turn this off and on again." }
     }
 
     private func use(_ t: Trust) {
@@ -326,12 +331,18 @@ final class Model: ObservableObject {
 
     func setUnattended(_ on: Bool) {
         do {
-            try LoginItem.set(on)
+            try loginItem.set(on)
             unattended = on
             UserDefaults.standard.set(on, forKey: "unattended")
-            unattendedStatus = on && LoginItem.waits ? "Allow Nubo Dock under General > Login Items & Extensions." : ""
+            unattendedStatus = on && loginItem.waits() ? "Allow Nubo Dock under General > Login Items & Extensions." : ""
         } catch { unattendedStatus = "macOS did not change it: \(error.localizedDescription)" }
         awake.stayAwake(unattended && sharing)
+    }
+
+    /// Whether the app starts with only the menu bar item. After an update it comes back as it was, because nobody may be there
+    /// to close a window. The window still comes up if something needs the user.
+    func startsHidden(atLogin: Bool, updated: Bool) -> Bool {
+        (updated || atLogin && !signedOut) && needs.isEmpty && !viewFailed && (sharing || access?.shares != true)
     }
 
     func disconnectViewer() { host?.disconnect() }
@@ -463,6 +474,8 @@ final class Model: ObservableObject {
             coverButton = black; fitButton = fit; unlockButton = open
             w.isReleasedWhenClosed = false
             w.collectionBehavior = [.fullScreenPrimary]
+            // The main window may have been closed meanwhile.
+            NSApp.setActivationPolicy(.regular)
             w.makeKeyAndOrderFront(nil)
         }
         hideButtons()
@@ -563,18 +576,23 @@ final class WindowCloser: NSObject, NSWindowDelegate {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let model = Model()
+    private let model: Model
     private var window: NSWindow?, status: StatusItem?
+    init(_ m: Model = Model()) { model = m }
     #if UPDATES
     private var updater: Updater?
     #endif
 
     func applicationDidFinishLaunching(_ n: Notification) {
         if readOnlyPlace(Bundle.main.bundleURL) && !openHere() { return NSApp.terminate(nil) }
-        let atLogin = LoginItem.launchedNow || UserDefaults.standard.bool(forKey: "startHidden")
+        let atLogin = LoginItem.launchedNow, updated = UserDefaults.standard.bool(forKey: "startHidden")
         UserDefaults.standard.removeObject(forKey: "startHidden")
         let menu = NSMenu(), app = NSMenuItem(), edit = NSMenuItem(), win = NSMenuItem()
         app.submenu = NSMenu()
+        let about = NSMenuItem(title: "About Nubo Dock", action: #selector(showAbout), keyEquivalent: "")
+        about.target = self
+        app.submenu?.addItem(about)
+        app.submenu?.addItem(.separator())
         app.submenu?.addItem(withTitle: "Quit Nubo Dock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         edit.submenu = NSMenu(title: "Edit")
         edit.submenu?.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
@@ -582,6 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         edit.submenu?.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         win.submenu = NSMenu(title: "Window")
+        win.submenu?.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         win.submenu?.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         menu.addItem(app); menu.addItem(edit); menu.addItem(win)
         NSApp.mainMenu = menu
@@ -596,10 +615,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window = w
         status = StatusItem(model) { [weak self] in self?.show() }
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in DispatchQueue.main.async { self?.hideFromDock() } }
-        model.onAsk = { [weak self] in self?.window?.orderFrontRegardless(); NSApp.requestUserAttention(.informationalRequest) }
+        model.onAsk = { [weak self] in NSApp.setActivationPolicy(.regular); self?.window?.orderFrontRegardless(); NSApp.requestUserAttention(.informationalRequest) }
         model.open()
         #if UPDATES
-        // After an update the app comes back as it was. Nobody may be there to close a window.
         model.updates.onInstall = { [weak self] in
             self?.model.closeSheets()
             if self?.window?.isVisible != true { UserDefaults.standard.set(true, forKey: "startHidden") }
@@ -607,13 +625,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updater = Updater(model.updates)
         let check = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         check.target = self
-        app.submenu?.insertItem(check, at: 0)
-        app.submenu?.insertItem(.separator(), at: 1)
+        app.submenu?.insertItem(check, at: 1)
         #endif
-        // At login it stays in the background, unless something needs the user.
-        if atLogin && model.sharing { NSApp.setActivationPolicy(.accessory) } else { show() }
+        if model.startsHidden(atLogin: atLogin, updated: updated) { NSApp.setActivationPolicy(.accessory) } else { show() }
     }
 
+    @objc private func showAbout() { About.show() }
     @objc private func checkForUpdates() { model.updates.isWaiting ? show() : model.updates.check() }
 
     /// From the disk image it would work only until that is ejected.
@@ -628,16 +645,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func show() {
         NSApp.setActivationPolicy(.regular)
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
 
     /// Without windows, only the menu bar item is left.
     private func hideFromDock() {
-        if model.sharing && !NSApp.windows.contains(where: { $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized) }) { NSApp.setActivationPolicy(.accessory) }
+        if !NSApp.windows.contains(where: { $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized) }) { NSApp.setActivationPolicy(.accessory) }
     }
 
     func applicationWillTerminate(_ n: Notification) { model.quits(); FileFetch.quit() }
-    func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { !model.sharing }
+    func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows v: Bool) -> Bool { if !v { show() }; return true }
 }
