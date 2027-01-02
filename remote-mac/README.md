@@ -25,6 +25,9 @@ Needs CMake (`brew install cmake`) and the git submodules: `git submodule update
     (cd core && ~/.blood/bin/blood test)
     ./test.sh                                   # after a build; about a minute
     ./test-update.sh                            # real updates of a test app, from a feed on this Mac
+    ./replace.sh                                # quits the running app and opens build/Nubo Dock.app, or the one you name
+
+`replace.sh` also works from a session of Nubo Dock on the Mac that it replaces the app on: the other Mac connects again by itself. If the new app does not run, or other Macs cannot connect to it, the old one is opened again.
 
 The account and relay tests, and a part of the access tests, start the backend's dev server from `../backend`, or from `BACKEND`.
 
