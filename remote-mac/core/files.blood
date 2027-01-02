@@ -1,0 +1,342 @@
+/// Copied files. One side sends only a list of them, and the other asks for the contents piece by piece. The caller opens, reads
+/// and writes the files.
+namespace rd
+
+/// The most entries in one list.
+pub const MAX_ENTRIES: u64 = 20_000
+/// The largest sum of sizes: what the system's functions for sizes take.
+priv const MAX_TOTAL: u64 = 9_223_372_036_854_775_807
+
+/// Where the path of an entry is, and which one it is in the list.
+@derive(Copy)
+priv struct Listed {
+    start: u64
+    len: u64
+    parent: u64
+    order: u64
+    folder: bool
+}
+
+/// Checks a whole list. The number of entries, or 0 unless all of it is right: paths and links are text, no path comes twice, and
+/// each one is in a folder that came before it. A link is no folder, so nothing can be written through one. `total` gets the sum
+/// of the sizes.
+pub fn file_list(src: [u8], mut total: u64) -> u32 {
+    total = 0
+    let all: Vec<Listed> = []
+    let e = FileEntry { kind: 0, path_len: 0, link_len: 0, mode: 0, size: 0, changed: 0, start: 0, parent_len: 0, pad: 0 }
+    let sum: u64 = 0
+    let at: u64 = 0
+    while at < src.len() {
+        if all.len() == MAX_ENTRIES || !file_entry(src, at, mut e) { return 0 }
+        let link = e.start + e.path_len.to_u64()
+        let end = link + e.link_len.to_u64()
+        if !text_ok(src[e.start..link]) || !text_ok(src[link..end]) { return 0 }
+        if e.size > MAX_TOTAL - sum { return 0 }
+        sum += e.size
+        all.push(Listed { start: e.start, len: e.path_len.to_u64(), parent: e.parent_len.to_u64(), order: all.len(), folder: e.kind == 2 })
+        at = end
+    }
+    all.sort_by({ a, b => std.bytes.cmp(src[a.start..a.start + a.len], src[b.start..b.start + b.len]) })
+    for i in 0..all.len() {
+        let x = all[i]
+        if i > 0 {
+            let y = all[i - 1]
+            if std.bytes.eq(src[x.start..x.start + x.len], src[y.start..y.start + y.len]) { return 0 }
+        }
+        if x.parent > 0 && !folder_before(src, all.view_of(), x) { return 0 }
+    }
+    total = sum
+    all.len().to_u32()
+}
+
+/// Whether the folder of `x` is in the sorted list `all`, and came before `x`.
+priv fn folder_before(src: [u8], all: [Listed], x: Listed) -> bool {
+    let want = src[x.start..x.start + x.parent]
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let y = all[mid]
+        match std.bytes.cmp(src[y.start..y.start + y.len], want) {
+            .Less => { low = mid + 1 }
+            .Greater => { high = mid }
+            .Equal => { return y.folder && y.order < x.order }
+        }
+    }
+    false
+}
+
+/// UTF-8 without a zero, which would end it early for the system.
+priv fn text_ok(src: [u8]) -> bool {
+    if src.find_byte(0, src.len(), 0) < src.len() { return false }
+    utf8_ok(src)
+}
+
+priv fn utf8_ok(src: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(src)?
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+/// The largest piece of a file.
+pub const PIECE: u32 = 65_536
+
+/// A piece of the file that is entry number `entry` of the list.
+@repr(C) @derive(Copy)
+pub struct Piece {
+    pub entry: u32
+    pub size: u32
+    pub offset: u64
+}
+
+/// The body of FILE_GET.
+pub fn put_file_get(p: Piece, mut out: [u8]) -> bool {
+    if out.len() < 16 { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, p.entry)
+    std.bytes.store_u32_le_slice(mut out, 4, p.size)
+    std.bytes.store_u64_le_slice(mut out, 8, p.offset)
+    true
+}
+
+pub fn parse_file_get(src: [u8], mut p: Piece) -> bool {
+    if src.len() != 16 { return false }
+    p = Piece { entry: std.bytes.load_u32_le(src, 0), size: std.bytes.load_u32_le(src, 4), offset: std.bytes.load_u64_le(src, 8) }
+    true
+}
+
+/// What comes before the contents in the body of FILE_PART.
+pub fn put_file_part(entry: u32, status: u32, offset: u64, mut out: [u8]) -> bool { put_file_get(Piece { entry: entry, size: status, offset: offset }, mut out) }
+
+/// Ask for `piece`.
+pub const FETCH_ASK: u32 = 1
+/// Make the folder `piece.entry`.
+pub const FETCH_FOLDER: u32 = 2
+/// Make the empty file `piece.entry`.
+pub const FETCH_EMPTY: u32 = 3
+/// A link, which is made at the end.
+pub const FETCH_SKIP: u32 = 4
+/// All contents are there. Make the links now, then call `end`.
+pub const FETCH_END: u32 = 5
+
+@repr(C) @derive(Copy)
+pub struct FetchStep {
+    pub what: u32
+    pub pad: u32
+    pub piece: Piece
+}
+
+/// Where the contents of an answer go.
+@repr(C) @derive(Copy)
+pub struct FetchWrite {
+    pub entry: u32
+    pub size: u32
+    /// Make the file first.
+    pub first: u32
+    /// It is complete after this.
+    pub last: u32
+}
+
+/// What `part` says. Also for a trap: give up.
+pub const PART_BAD: u32 = 0
+pub const PART_WRITE: u32 = 1
+/// A file changed, or the other Mac cannot read it.
+pub const PART_LOST: u32 = 2
+pub const PART_IGNORE: u32 = 3
+
+priv const PROMISED: u32 = 0
+priv const RUNNING: u32 = 1
+/// FETCH_END was given.
+priv const ENDING: u32 = 2
+priv const DONE: u32 = 3
+priv const FAILED: u32 = 4
+
+/// A piece that was asked for.
+@repr(C) @derive(Copy)
+pub struct Wanted {
+    pub piece: Piece
+    pub asked_us: u64
+    pub last: u32
+    pub pad: u32
+}
+
+/// The receiving side of one copy. Answers come in the order of the requests, so every file is written from its start to its end.
+@repr(C) @derive(Copy)
+pub struct Fetch {
+    pub flow: Flow
+    /// As many as `Flow` lets through.
+    pub wanted: [Wanted; 32]
+    pub waiting: u32
+    pub state: u32
+    /// The entry and the place in it that are next.
+    pub entry: u32
+    pub pad: u32
+    pub offset: u64
+    /// Bytes that came.
+    pub got: u64
+    pub heard_us: u64
+}
+
+priv const STALLED_US: u64 = 120_000_000
+
+pub fn Fetch.start() -> Fetch {
+    let none = Wanted { piece: Piece { entry: 0, size: 0, offset: 0 }, asked_us: 0, last: 0, pad: 0 }
+    Fetch { flow: Flow.start(), wanted: [none; 32], waiting: 0, state: PROMISED, entry: 0, pad: 0, offset: 0, got: 0, heard_us: 0 }
+}
+
+/// Somebody wants the files. True the first time.
+pub fn Fetch.run(mut f: Fetch, now_us: u64) -> bool {
+    if f.state != PROMISED { return false }
+    f.state = RUNNING
+    f.heard_us = now_us
+    true
+}
+
+/// What to do next. Call it until it is false, with the kind and size of entry `f.entry`, or with kind 0 past the last one.
+pub fn Fetch.next(mut f: Fetch, kind: u32, size: u64, now_us: u64, mut s: FetchStep) -> bool {
+    if f.state != RUNNING { return false }
+    let none = Piece { entry: f.entry, size: 0, offset: 0 }
+    if kind == 0 {
+        if f.waiting > 0 { return false }
+        f.state = ENDING
+        s = FetchStep { what: FETCH_END, pad: 0, piece: none }
+        return true
+    }
+    if kind == 1 && size > 0 {
+        if f.offset >= size || f.waiting >= 32 || !f.flow.ask() { return false }
+        let left = size - f.offset
+        let p = Piece { entry: f.entry, size: if left < PIECE.to_u64() { left.to_u32() } else { PIECE }, offset: f.offset }
+        let last = p.size.to_u64() == left
+        f.wanted[f.waiting.to_u64()] = Wanted { piece: p, asked_us: now_us, last: if last { 1 } else { 0 }, pad: 0 }
+        f.waiting += 1
+        if last {
+            f.entry += 1
+            f.offset = 0
+        } else {
+            f.offset += p.size.to_u64()
+        }
+        s = FetchStep { what: FETCH_ASK, pad: 0, piece: p }
+        return true
+    }
+    f.entry += 1
+    s = FetchStep { what: if kind == 1 { FETCH_EMPTY } else if kind == 2 { FETCH_FOLDER } else { FETCH_SKIP }, pad: 0, piece: none }
+    true
+}
+
+/// `src` is the body of a FILE_PART. After PART_WRITE its bytes from 16 on belong where `w` says.
+pub fn Fetch.part(mut f: Fetch, src: [u8], now_us: u64, mut w: FetchWrite) -> u32 {
+    if f.state != RUNNING || f.waiting == 0 { return PART_IGNORE }
+    let want = f.wanted[0]
+    f.waiting -= 1
+    for i in 0..f.waiting.to_u64() { f.wanted[i] = f.wanted[i + 1] }
+    if src.len() < 16 || std.bytes.load_u32_le(src, 0) != want.piece.entry || std.bytes.load_u64_le(src, 8) != want.piece.offset { return PART_BAD }
+    if std.bytes.load_u32_le(src, 4) != 0 || src.len() != 16 + want.piece.size.to_u64() { return PART_LOST }
+    f.got += want.piece.size.to_u64()
+    f.heard_us = now_us
+    f.flow.answer(if now_us > want.asked_us { now_us - want.asked_us } else { 0 })
+    w = FetchWrite { entry: want.piece.entry, size: want.piece.size, first: if want.piece.offset == 0 { 1 } else { 0 }, last: want.last }
+    PART_WRITE
+}
+
+/// Everything is in its place. True once, and never after `fail`.
+pub fn Fetch.end(mut f: Fetch) -> bool {
+    if f.state != ENDING { return false }
+    f.state = DONE
+    true
+}
+
+/// The copy is given up. True once, and never after `end`.
+pub fn Fetch.fail(mut f: Fetch) -> bool {
+    if f.state >= DONE { return false }
+    f.state = FAILED
+    true
+}
+
+/// Nothing came for two minutes, or the last step takes that long.
+pub fn Fetch.stalled(f: Fetch, now_us: u64) -> bool { (f.state == RUNNING || f.state == ENDING) && now_us > f.heard_us && now_us - f.heard_us > STALLED_US }
+
+/// A list that this Mac sent, whose files the other one may ask for.
+@repr(C) @derive(Copy)
+pub struct Offer {
+    pub id: u32
+    pub pad: u32
+    pub total: u64
+    /// Bytes that were asked for.
+    pub sent: u64
+    /// 0: nothing was asked for yet.
+    pub last_us: u64
+}
+
+/// The sending side. Older lists stay for a while, because a paste of them may be running.
+@repr(C) @derive(Copy)
+pub struct Offers {
+    /// The newest is the last one.
+    pub list: [Offer; 4]
+    pub count: u32
+    /// Pieces that the disk has not given yet.
+    pub reading: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct Sending {
+    /// Which of the lists, from 0.
+    pub place: u32
+    pub pad: u32
+    pub sent: u64
+    pub total: u64
+}
+
+priv const MAX_READING: u32 = 64
+priv const ARRIVE_US: u64 = 2_000_000
+priv const SHOWN_US: u64 = 3_000_000
+
+pub fn Offers.start() -> Offers { Offers { list: [Offer { id: 0, pad: 0, total: 0, sent: 0, last_us: 0 }; 4], count: 0, reading: 0 } }
+
+/// The oldest list goes when there are more than four.
+pub fn Offers.add(mut o: Offers, id: u32, total: u64) {
+    if o.count == 4 {
+        for i in 0..3u64 { o.list[i] = o.list[i + 1] }
+        o.count = 3
+    }
+    o.list[o.count.to_u64()] = Offer { id: id, pad: 0, total: total, sent: 0, last_us: 0 }
+    o.count += 1
+}
+
+pub fn Offers.clear(mut o: Offers) { o.count = 0 }
+
+/// Whether the disk should be asked for this piece. `size` is the size in the list, and 0 when that entry is no file. Then call
+/// `read` when the disk has answered.
+pub fn Offers.asked(mut o: Offers, id: u32, p: Piece, size: u64, now_us: u64) -> bool {
+    if o.reading >= MAX_READING || p.size == 0 || p.size > PIECE || p.offset > size || p.size.to_u64() > size - p.offset { return false }
+    for i in 0..o.count.to_u64() {
+        if o.list[i].id != id { continue }
+        o.list[i].sent += p.size.to_u64()
+        o.list[i].last_us = now_us
+        o.reading += 1
+        return true
+    }
+    false
+}
+
+pub fn Offers.read(mut o: Offers) { if o.reading > 0 { o.reading -= 1 } }
+
+priv fn since(now_us: u64, then_us: u64) -> u64 { if now_us > then_us { now_us - then_us } else { 0 } }
+
+/// The other side has everything that was offered. What it asked for last may need a moment to get there.
+pub fn Offers.taken(o: Offers, now_us: u64) -> bool {
+    for i in 0..o.count.to_u64() { if o.list[i].sent < o.list[i].total || since(now_us, o.list[i].last_us) <= ARRIVE_US { return false } }
+    true
+}
+
+/// The newest list that is being fetched right now.
+pub fn Offers.sending(o: Offers, now_us: u64, mut s: Sending) -> bool {
+    let i = o.count.to_u64()
+    while i > 0 {
+        i -= 1
+        let x = o.list[i]
+        if x.last_us == 0 || x.sent >= x.total || since(now_us, x.last_us) >= SHOWN_US { continue }
+        s = Sending { place: i.to_u32(), pad: 0, sent: x.sent, total: x.total }
+        return true
+    }
+    false
+}

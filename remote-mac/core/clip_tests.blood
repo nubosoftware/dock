@@ -1,0 +1,223 @@
+namespace rd
+
+/// Adds one form to a copy, as the app writes it.
+priv fn form(mut out: std.bytes.Bytes, kind: u32, body: [u8]) {
+    let b: [u8; 8] = [0u8; 8]
+    assert put_clip_form(kind, body.len(), out.len(), mut b)
+    out.push_bytes(b[0..8])
+    out.push_bytes(body)
+}
+
+priv fn no_copy() -> Copied { Copied { kind: 0, x: 0, y: 0, pad: 0, parts: [ClipForm { form: 0, len: 0, start: 0 }; 5] } }
+
+/// The kind of a copy with these forms: 0 is none. Forms 1 to 5 get the body "a", and 6 a right place.
+priv fn kind_of(forms: [u32]) -> u32 {
+    let out = std.bytes.Bytes.with_capacity(128)
+    for f in forms {
+        if f == 6 {
+            form(mut out, 6, b"\x07\x00\x00\x00\xff\xff\x00\x00")
+        } else if f == 7 {
+            form(mut out, 7, b"")
+        } else {
+            form(mut out, f, b"a")
+        }
+    }
+    let c = no_copy()
+    if copied(out.view_of(), mut c) { c.kind } else { 0 }
+}
+
+test "a copy is contents, or one list of files" {
+    for f in 1..5u32 { assert kind_of([f]) == COPIED_CONTENTS }
+    assert kind_of([1, 2, 3, 4]) == COPIED_CONTENTS && kind_of([4, 1]) == COPIED_CONTENTS
+    assert kind_of([5]) == COPIED_FILES
+    assert kind_of([6, 5]) == COPIED_DROP && kind_of([5, 6]) == COPIED_DROP
+    assert kind_of([7, 5]) == COPIED_DRAG && kind_of([5, 7]) == COPIED_DRAG
+}
+
+test "what does not belong together is refused" {
+    for f in 1..5u32 {
+        assert kind_of([f, 5]) == 0 && kind_of([5, f]) == 0
+        assert kind_of([6, f]) == 0 && kind_of([7, f]) == 0
+        assert kind_of([6, 5, f]) == 0 && kind_of([f, 7, 5]) == 0
+    }
+    assert kind_of([6]) == 0 && kind_of([7]) == 0
+    assert kind_of([6, 7, 5]) == 0 && kind_of([7, 6, 5]) == 0
+    for f in 1..8u32 { assert kind_of([f, f]) == 0 }
+    assert kind_of([6, 6, 5]) == 0 && kind_of([7, 7, 5]) == 0 && kind_of([6, 5, 5]) == 0
+}
+
+test "a copy says where its parts are" {
+    let out = std.bytes.Bytes.with_capacity(128)
+    form(mut out, 1, b"text")
+    form(mut out, 4, b"picture")
+    let c = no_copy()
+    assert copied(out.view_of(), mut c) && c.kind == COPIED_CONTENTS
+    assert c.parts[0].form == 1 && c.parts[0].start == 8 && c.parts[0].len == 4
+    assert c.parts[3].form == 4 && c.parts[3].start == 20 && c.parts[3].len == 7
+    assert c.parts[1].len == 0 && c.parts[2].len == 0 && c.parts[4].len == 0
+    let drop = std.bytes.Bytes.with_capacity(128)
+    form(mut drop, 6, b"\x07\x00\x00\x00\xff\xff\x00\x00")
+    form(mut drop, 5, b"list")
+    assert copied(drop.view_of(), mut c) && c.kind == COPIED_DROP && c.x == 7 && c.y == 65_535
+    assert c.parts[4].start == 24 && c.parts[4].len == 4 && c.parts[0].len == 0
+    // Outside the screen.
+    let far = std.bytes.Bytes.with_capacity(128)
+    form(mut far, 6, b"\x00\x00\x01\x00\x00\x00\x00\x00")
+    form(mut far, 5, b"list")
+    assert !copied(far.view_of(), mut c)
+}
+
+test "all of a copy is right, or none of it is taken" {
+    let c = no_copy()
+    assert !copied(b"", mut c)
+    let out = std.bytes.Bytes.with_capacity(128)
+    form(mut out, 1, b"text")
+    form(mut out, 2, b"rtf")
+    let all = out.view_of()
+    assert copied(all, mut c)
+    for n in 0..all.len() { assert copied(all[0..n], mut c) == (n == 12) }
+    let more = std.bytes.Bytes.with_capacity(128)
+    form(mut more, 1, b"text")
+    more.push_byte(0)
+    assert !copied(more.view_of(), mut c)
+}
+
+test "text that is none is left out, and the rest is kept" {
+    let c = no_copy()
+    let out = std.bytes.Bytes.with_capacity(128)
+    form(mut out, 1, b"a\xff")
+    assert !copied(out.view_of(), mut c)
+    form(mut out, 2, b"\xff")
+    assert copied(out.view_of(), mut c) && c.kind == COPIED_CONTENTS && c.parts[0].len == 0 && c.parts[1].len == 1
+    // A zero is allowed in text.
+    let zero = std.bytes.Bytes.with_capacity(128)
+    form(mut zero, 1, b"a\x00b")
+    assert copied(zero.view_of(), mut c) && c.parts[0].len == 3
+    let list = std.bytes.Bytes.with_capacity(128)
+    form(mut list, 5, b"")
+    assert !copied(list.view_of(), mut c)
+    // Empty forms count for nothing.
+    let empty = std.bytes.Bytes.with_capacity(128)
+    form(mut empty, 1, b"")
+    assert !copied(empty.view_of(), mut c)
+}
+
+test "a copy is at most 8 MB with everything in it" {
+    let b: [u8; 8] = [0u8; 8]
+    assert put_clip_form(1, 8_388_600, 0, mut b) && !put_clip_form(1, 8_388_601, 0, mut b)
+    assert std.bytes.load_u32_le(b, 0) == 1 && std.bytes.load_u32_le(b, 4) == 8_388_600
+    assert put_clip_form(5, 8_388_584, 16, mut b) && !put_clip_form(5, 8_388_585, 16, mut b)
+    assert put_clip_form(1, 0, 8_388_600, mut b) && !put_clip_form(1, 0, 8_388_601, mut b) && !put_clip_form(1, 0, 8_388_609, mut b)
+    assert !put_clip_form(1, 0xffff_ffff_ffff_ffff, 0, mut b) && !put_clip_form(1, 0, 0xffff_ffff_ffff_ffff, mut b)
+    assert !put_clip_form(0, 1, 0, mut b) && !put_clip_form(8, 1, 0, mut b) && !put_clip_form(6, 7, 0, mut b) && !put_clip_form(7, 1, 0, mut b)
+    assert !put_clip_form(1, 1, 0, mut b[0..7])
+}
+
+test "any bytes are judged without a trap, and nothing points outside" (seed: u64, mut random: std.Tape) {
+    let b: [u8; 64] = [0u8; 64]
+    for _ in 0..60u64 {
+        for i in 0..64u64 { b[i] = if random.pick(3) == 0 { random.pick(9).to_u8() } else { 0 } }
+        let size = random.pick(65)
+        let c = no_copy()
+        if copied(b[0..size], mut c) {
+            assert c.kind >= 1 && c.kind <= 4
+            for i in 0..5u64 { assert c.parts[i].len == 0 || (c.parts[i].start >= 8 && c.parts[i].start + c.parts[i].len.to_u64() <= size) }
+            assert (c.parts[4].len > 0) == (c.kind != COPIED_CONTENTS)
+        }
+    }
+}
+
+priv fn no_part() -> ClipPart { ClipPart { start: 0, len: 0, flags: 0, id: 0, pad: 0 } }
+
+/// Takes the next piece, and compares it.
+priv fn sends(mut c: ClipOut, start: u64, len: u32, flags: u32) -> bool {
+    let p = no_part()
+    c.next(mut p) && p.start == start && p.len == len && p.flags == flags && p.id == c.id
+}
+
+priv fn waits(mut c: ClipOut) -> bool {
+    let p = no_part()
+    !c.next(mut p)
+}
+
+test "a copy goes out in pieces, two on their way at most" {
+    let c = ClipOut.start()
+    assert waits(mut c) && !c.busy() && c.quiet()
+    c.begin(1, false)
+    assert c.id == 1 && c.busy()
+    assert sends(mut c, 0, 1, 3) && waits(mut c) && !c.busy() && !c.quiet()
+    assert c.acknowledged(1) == false && c.quiet()
+    c.begin(32_768, false)
+    assert c.id == 2 && sends(mut c, 0, 32_768, 3) && waits(mut c)
+    c.begin(100_000, false)
+    assert sends(mut c, 0, 32_768, 1) && sends(mut c, 32_768, 32_768, 0) && waits(mut c) && c.busy()
+    assert c.acknowledged(3) && sends(mut c, 65_536, 32_768, 0) && waits(mut c) && c.busy()
+    assert c.acknowledged(3) && sends(mut c, 98_304, 1_696, 2) && waits(mut c) && !c.busy() && !c.quiet()
+    assert !c.acknowledged(3) && !c.quiet()
+    assert !c.acknowledged(3) && c.quiet()
+}
+
+test "only acknowledgements for this copy count" {
+    let c = ClipOut.start()
+    assert !c.acknowledged(0) && !c.acknowledged(1)
+    c.begin(100_000, false)
+    assert sends(mut c, 0, 32_768, 1) && sends(mut c, 32_768, 32_768, 0)
+    // A newer copy replaces it.
+    c.begin(100_000, false)
+    assert sends(mut c, 0, 32_768, 1) && sends(mut c, 32_768, 32_768, 0)
+    assert !c.acknowledged(1) && !c.acknowledged(1) && waits(mut c)
+    assert c.acknowledged(2) && sends(mut c, 65_536, 32_768, 0) && waits(mut c)
+}
+
+test "the numbers of copies start again after the last one" {
+    let c = ClipOut.start()
+    c.id = 0xffff_ffff
+    c.begin(5, false)
+    assert c.id == 0 && sends(mut c, 0, 5, 3)
+}
+
+test "a list stays busy until it is on the other clipboard" {
+    let c = ClipOut.start()
+    c.begin(40_000, true)
+    assert sends(mut c, 0, 32_768, 1) && sends(mut c, 32_768, 7_232, 2) && waits(mut c) && c.busy()
+    assert !c.acknowledged(1) && c.busy()
+    assert c.acknowledged(1) && !c.busy() && c.quiet()
+    // One that is not for the clipboard does not.
+    c.begin(40, false)
+    assert sends(mut c, 0, 40, 3) && !c.busy()
+    // And a list that was replaced by a text is not waited for.
+    c.begin(40, true)
+    assert sends(mut c, 0, 40, 3) && c.busy()
+    c.begin(40, false)
+    assert sends(mut c, 0, 40, 3) && !c.busy()
+}
+
+test "the other side puts the pieces together again" (seed: u64, mut random: std.Tape) {
+    let c = ClipOut.start()
+    let take = ClipIn.start()
+    for _ in 0..12u64 {
+        let size = match random.pick(3) { 0 => 1 + random.pick(70_000), 1 => 32_768 * (1 + random.pick(5)), _ => 1 + random.pick(600_000) }
+        c.begin(size, random.pick(2) == 0)
+        let p = no_part()
+        let at: u64 = 0
+        let open: u64 = 0
+        let done = false
+        // Some are replaced before they are through.
+        let steps = if random.pick(4) == 0 { random.pick(6) } else { 200 }
+        for _ in 0..steps {
+            while c.next(mut p) {
+                assert p.start == at && p.len > 0 && p.len <= CLIP_PIECE
+                at += p.len.to_u64()
+                open += 1
+                assert open <= 2
+                let r = take.take(p.id, p.flags, p.len)
+                assert (r & CLIP_KEEP) != 0 && ((r & CLIP_DONE) != 0) == (at == size)
+                done = (r & CLIP_DONE) != 0
+            }
+            if open == 0 { break }
+            let _ = c.acknowledged(c.id)
+            open -= 1
+        }
+        if steps == 200 { assert done && at == size && take.size.to_u64() == size && c.quiet() && !c.busy() }
+    }
+}
