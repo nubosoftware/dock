@@ -138,12 +138,6 @@ final class FileSource {
 }
 
 func percent(_ a: UInt64, _ all: UInt64) -> String { "\(all == 0 ? 100 : Int(Double(a) / Double(all) * 100))% of \(ByteCountFormatter.string(fromByteCount: Int64(all), countStyle: .file))" }
-extension Data {
-    func u32(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 | UInt32(self[startIndex + at + $1]) << (8 * $1) } }
-    func u64(_ at: Int) -> UInt64 { UInt64(u32(at)) | UInt64(u32(at + 4)) << 32 }
-    mutating func put(_ n: UInt32) { Swift.withUnsafeBytes(of: n.littleEndian) { append(contentsOf: $0) } }
-    mutating func put(_ n: UInt64) { Swift.withUnsafeBytes(of: n.littleEndian) { append(contentsOf: $0) } }
-}
 
 /// Files that were copied on the other Mac, on their way to a folder of this app's own. Safe to use from any thread.
 final class FileFetch: NSObject, NSPasteboardItemDataProvider {

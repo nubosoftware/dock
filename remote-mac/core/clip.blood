@@ -1,0 +1,133 @@
+/// Copy and paste. What a copy may hold, and sending one in pieces. The caller reads and writes the clipboards.
+namespace rd
+
+/// What was copied, in any of the forms 1 to 4.
+pub const COPIED_CONTENTS: u32 = 1
+/// A list of files for the clipboard.
+pub const COPIED_FILES: u32 = 2
+/// Files that the viewer dropped at `x` and `y`.
+pub const COPIED_DROP: u32 = 3
+/// Files that are being dragged on the host.
+pub const COPIED_DRAG: u32 = 4
+
+@repr(C) @derive(Copy)
+pub struct Copied {
+    pub kind: u32
+    pub x: u32
+    pub y: u32
+    pub pad: u32
+    /// The forms 1 to 5 in this order. `len` is 0 for one that is not there.
+    pub parts: [ClipForm; 5]
+}
+
+/// Reads a whole copy. True only when all of it is right and belongs together. The list of files is not checked here, see `file_list`.
+pub fn copied(src: [u8], mut c: Copied) -> bool {
+    let got = Copied { kind: 0, x: 0, y: 0, pad: 0, parts: [ClipForm { form: 0, len: 0, start: 0 }; 5] }
+    let f = ClipForm { form: 0, len: 0, start: 0 }
+    // One bit for each form that came.
+    let seen: u32 = 0
+    let usable: u32 = 0
+    let at: u64 = 0
+    while at < src.len() {
+        if !clip_form(src, at, mut f) { return false }
+        let bit = 1u32 << f.form
+        if (seen & bit) != 0 { return false }
+        seen |= bit
+        let body = src[f.start..f.start + f.len.to_u64()]
+        at = f.start + f.len.to_u64()
+        if f.form == 6 {
+            let s = Spot { x: 0, y: 0 }
+            if !parse_spot(body, mut s) { return false }
+            got.x = s.x
+            got.y = s.y
+        }
+        // Other programs cannot use text that is not UTF-8. The same copy may have another form of it.
+        if f.form > 5 || f.len == 0 || (f.form == 1 && !utf8_ok(body)) { continue }
+        got.parts[(f.form - 1).to_u64()] = f
+        usable |= bit
+    }
+    // Bits 1 to 4 are contents, 5 is the list, 6 the place and 7 a drag.
+    got.kind = match seen >> 5 {
+        0 => if usable != 0 { COPIED_CONTENTS } else { 0 },
+        1 => COPIED_FILES,
+        3 => COPIED_DROP,
+        5 => COPIED_DRAG,
+        _ => 0,
+    }
+    if got.kind == 0 || (got.kind != COPIED_CONTENTS && ((seen & 31) != 0 || usable == 0)) { return false }
+    c = got
+    true
+}
+
+/// Writes what comes before a form's `len` bytes, when `before` bytes of the copy are there already. False when the copy would be
+/// too large.
+pub fn put_clip_form(form: u32, len: u64, before: u64, mut out: [u8]) -> bool {
+    let most = MAX_CLIP.to_u64()
+    if out.len() < 8 || form < 1 || form > 7 || (form == 6 && len != 8) || (form == 7 && len != 0) { return false }
+    if before > most - 8 || len > most - 8 - before { return false }
+    std.bytes.store_u32_le_slice(mut out, 0, form)
+    std.bytes.store_u32_le_slice(mut out, 4, len.to_u32())
+    true
+}
+
+/// Smaller than the largest allowed piece, so that the video and the pointer never wait long behind one.
+priv const SEND_PIECE: u64 = 32_768
+priv const MAX_ON_WAY: u32 = 2
+
+/// Sends one copy at a time. A new one replaces what was not sent yet.
+@repr(C) @derive(Copy)
+pub struct ClipOut {
+    pub size: u64
+    pub at: u64
+    /// Names the copy.
+    pub id: u32
+    /// Pieces without an acknowledgement.
+    pub waiting: u32
+    /// 1: a list for the clipboard, which is not there yet.
+    pub listing: u32
+    pub pad: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct ClipPart {
+    pub start: u64
+    pub len: u32
+    /// Bit 0 on the first piece, bit 1 on the last.
+    pub flags: u32
+    pub id: u32
+    pub pad: u32
+}
+
+pub fn ClipOut.start() -> ClipOut { ClipOut { size: 0, at: 0, id: 0, waiting: 0, listing: 0, pad: 0 } }
+
+/// `listing`: files that the other side promises on its clipboard, so a paste has to wait until they are there.
+pub fn ClipOut.begin(mut c: ClipOut, size: u64, listing: bool) {
+    let id = if c.id == 0xffff_ffff { 0 } else { c.id + 1 }
+    c = ClipOut { size: size, at: 0, id: id, waiting: 0, listing: if listing { 1 } else { 0 }, pad: 0 }
+}
+
+/// The next piece to send. Call it until it is false, after `begin` and after every acknowledgement.
+pub fn ClipOut.next(mut c: ClipOut, mut p: ClipPart) -> bool {
+    if c.at >= c.size || c.waiting >= MAX_ON_WAY { return false }
+    let left = c.size - c.at
+    let len = if left < SEND_PIECE { left } else { SEND_PIECE }
+    p = ClipPart { start: c.at, len: len.to_u32(), flags: (if c.at == 0 { 1u32 } else { 0 }) | (if len == left { 2u32 } else { 0 }), id: c.id, pad: 0 }
+    c.at += len
+    c.waiting += 1
+    true
+}
+
+/// The other side has a piece. True when there may be more to send, or when it may have become idle with this.
+pub fn ClipOut.acknowledged(mut c: ClipOut, id: u32) -> bool {
+    if id != c.id || c.waiting == 0 { return false }
+    c.waiting -= 1
+    if c.at < c.size { return true }
+    if c.listing == 0 || c.waiting > 0 { return false }
+    c.listing = 0
+    true
+}
+
+/// What was copied has to be there before a paste goes to the other side.
+pub fn ClipOut.busy(c: ClipOut) -> bool { c.at < c.size || c.listing != 0 }
+/// Nothing is on its way.
+pub fn ClipOut.quiet(c: ClipOut) -> bool { !c.busy() && c.waiting == 0 }

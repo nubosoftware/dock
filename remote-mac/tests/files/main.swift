@@ -7,6 +7,12 @@ if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "paste" { // wh
     let b = NSPasteboard(name: .init(CommandLine.arguments[2])), u = b.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
     for x in u { try fm.copyItem(at: x, to: URL(fileURLWithPath: CommandLine.arguments[3]).appendingPathComponent(x.lastPathComponent)) }; print(u.count); exit(0)
 }
+extension Data {
+    func u32(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 | UInt32(self[startIndex + at + $1]) << (8 * $1) } }
+    func u64(_ at: Int) -> UInt64 { UInt64(u32(at)) | UInt64(u32(at + 4)) << 32 }
+    mutating func put(_ n: UInt32) { Swift.withUnsafeBytes(of: n.littleEndian) { append(contentsOf: $0) } }
+    mutating func put(_ n: UInt64) { Swift.withUnsafeBytes(of: n.littleEndian) { append(contentsOf: $0) } }
+}
 _ = NSApplication.shared; NSApp.setActivationPolicy(.prohibited)
 var bad = 0
 func ok(_ b: Bool, _ s: String) { if !b { bad += 1 }; print(b ? "ok  " : "FAIL", s) }

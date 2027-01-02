@@ -66,14 +66,32 @@ pub fn alive_heard(mut a: rd.Alive, now_us: u64) { a.heard(now_us) }
 @export("rd_alive_dead")
 pub fn alive_dead(a: rd.Alive, now_us: u64) -> u32 { flag(a.dead(now_us)) }
 
-@export("rd_clip_form")
-pub fn clip_form(src: [u8], at: u64, mut f: rd.ClipForm) -> u32 { flag(rd.clip_form(src, at, mut f)) }
+@export("rd_copied")
+pub fn copied(src: [u8], mut c: rd.Copied) -> u32 { flag(rd.copied(src, mut c)) }
+
+@export("rd_put_clip_form")
+pub fn put_clip_form(form: u32, len: u64, before: u64, mut out: [u8]) -> u32 { flag(rd.put_clip_form(form, len, before, mut out)) }
+
+@export("rd_clip_out_start")
+pub fn clip_out_start(mut c: rd.ClipOut) { c = rd.ClipOut.start() }
+
+@export("rd_clip_out_begin")
+pub fn clip_out_begin(mut c: rd.ClipOut, size: u64, listing: u32) { c.begin(size, listing != 0) }
+
+@export("rd_clip_out_next")
+pub fn clip_out_next(mut c: rd.ClipOut, mut p: rd.ClipPart) -> u32 { flag(c.next(mut p)) }
+
+@export("rd_clip_out_acknowledged")
+pub fn clip_out_acknowledged(mut c: rd.ClipOut, id: u32) -> u32 { flag(c.acknowledged(id)) }
+
+@export("rd_clip_out_busy")
+pub fn clip_out_busy(c: rd.ClipOut) -> u32 { flag(c.busy()) }
+
+@export("rd_clip_out_quiet")
+pub fn clip_out_quiet(c: rd.ClipOut) -> u32 { flag(c.quiet()) }
 
 @export("rd_put_spot")
 pub fn put_spot(s: rd.Spot, mut out: [u8]) -> u32 { flag(rd.put_spot(s, mut out)) }
-
-@export("rd_parse_spot")
-pub fn parse_spot(src: [u8], mut s: rd.Spot) -> u32 { flag(rd.parse_spot(src, mut s)) }
 
 @export("rd_clip_start")
 pub fn clip_start(mut c: rd.ClipIn) { c = rd.ClipIn.start() }
