@@ -7,7 +7,7 @@ Nubo Dock is a remote desktop for Macs: a Mac app, and a server that people can 
 | Path | What |
 |---|---|
 | `remote-mac/app/` | The Mac app, in Swift |
-| `remote-mac/core/` | Message format, checks and pacing, in Blood. No macOS code here, so that a Windows app can use it too |
+| `remote-mac/core/` | Message format, checks, pacing and the choice of the path between the Macs, in Blood. No macOS code here, so that a Windows app can use it too |
 | `remote-mac/tests/` | App tests, one folder for each group |
 | `remote-mac/third_party/` | Git submodules. Don't edit them |
 | `backend/src/` | The control service and the relay, in TypeScript on Node.js 26 |
